@@ -1,48 +1,80 @@
+from __future__ import annotations
+
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QObject, Qt, QThread, QTime, QTimer, Signal, Slot
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QDateEdit, QFileDialog, QFrame,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
-    QPushButton, QTableWidget, QTableWidgetItem, QTimeEdit, QVBoxLayout,
-    QWidget,
+    QComboBox, QDateEdit, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QSplitter,
+    QTableWidgetItem, QTimeEdit, QVBoxLayout, QWidget,
 )
 
 from ..core.applog import LogEntry, LogQuery, LogService, SEVERITIES
 from ..core.log_export import default_export_filename, export_logs
 from ..core.paths import APP_NAME
-
+from .components import ActionButton, DataTable, EmptyState, LoadingIndicator, SearchField
+from .theme.tokens import ERROR, INFO, TEXT_SECONDARY, WARNING
 
 MAX_DISPLAY_ROWS = 1000
+
+_LEVEL_COLORS = {
+    "CRITICAL": ERROR,
+    "ERROR": ERROR,
+    "WARNING": WARNING,
+    "INFO": INFO,
+    "DEBUG": TEXT_SECONDARY,
+}
 
 
 class _LogQueryWorker(QObject):
     finished = Signal(object)
 
-    def __init__(self, service: LogService, query: LogQuery):
+    def __init__(self, service: LogService, query: LogQuery, search_text: str):
         super().__init__()
         self.service = service
         self.query = query
+        self.search_text = search_text.strip().lower()
 
     def run(self) -> None:
         all_matches = self.service.query(self.query)
+        if self.search_text:
+            term = self.search_text
+            all_matches = [
+                e for e in all_matches
+                if term in (e.message or "").lower()
+                or term in (e.step or "").lower()
+                or term in (e.volume or "").lower()
+                or term in (e.deed or "").lower()
+                or term in (e.run_id or "").lower()
+            ]
         self.finished.emit((all_matches[:MAX_DISPLAY_ROWS], len(all_matches)))
 
 
 class _LogExportWorker(QObject):
     finished = Signal(object, str)
 
-    def __init__(self, service: LogService, query: LogQuery, dest: Path, fmt: str):
+    def __init__(self, service: LogService, query: LogQuery, dest: Path, fmt: str, search_text: str = ""):
         super().__init__()
         self.service = service
         self.query = query
         self.dest = dest
         self.fmt = fmt
+        self.search_text = search_text.strip().lower()
 
     def run(self) -> None:
         try:
             entries = self.service.query(self.query)
+            if self.search_text:
+                term = self.search_text
+                entries = [
+                    e for e in entries
+                    if term in (e.message or "").lower()
+                    or term in (e.step or "").lower()
+                    or term in (e.volume or "").lower()
+                    or term in (e.deed or "").lower()
+                ]
             res = export_logs(entries, self.dest, fmt=self.fmt)
             self.finished.emit(res, "")
         except Exception as exc:
@@ -50,23 +82,26 @@ class _LogExportWorker(QObject):
 
 
 class LogViewerWidget(QWidget):
-    """Filterable centralized log viewer and CSV/JSONL exporter."""
+    """Filterable centralized JSONL log explorer with detail inspector and CSV/JSONL export."""
 
-    def __init__(self, log_service: LogService):
+    def __init__(self, log_service: LogService, on_toast=None):
         super().__init__()
         self.log_service = log_service
+        self.on_toast = on_toast
         self._entries: list[LogEntry] = []
         self._busy = False
+        self._last_exported_count: int | None = None
         self._threads: list[tuple[QThread, QObject]] = []
+        self._initial_query_started = False
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 8, 0, 0)
-        root.setSpacing(10)
+        root.setContentsMargins(20, 16, 20, 18)
+        root.setSpacing(12)
 
         card = QFrame(objectName="card")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(14, 12, 14, 12)
-        card_layout.setSpacing(8)
+        card_layout.setContentsMargins(16, 14, 16, 14)
+        card_layout.setSpacing(10)
 
         today = QDate.currentDate()
         self.start_date = QDateEdit(today.addDays(-3))
@@ -93,71 +128,122 @@ class LogViewerWidget(QWidget):
         self.volume_edit.setPlaceholderText("Volume")
         self.deed_edit = QLineEdit()
         self.deed_edit.setPlaceholderText("Deed No.")
+        self.search_edit = SearchField("Search log messages or steps...")
 
-        self.btn_filter = QPushButton("Apply Filters", objectName="primary")
-        self.btn_export_csv = QPushButton("Export CSV...")
-        self.btn_export_jsonl = QPushButton("Export JSONL...")
+        self.btn_filter = ActionButton("Apply Filters", "primary", parent=self)
+        self.btn_clear = ActionButton("Clear", "small", parent=self)
+        self.btn_export_csv = ActionButton("Export CSV...", "secondary", parent=self)
+        self.btn_export_jsonl = ActionButton("Export JSONL...", "secondary", parent=self)
 
         row1 = QHBoxLayout()
-        row1.setSpacing(6)
-        row1.addWidget(QLabel("Start:"))
+        row1.setSpacing(8)
+        row1.addWidget(QLabel("Start:", objectName="key"))
         row1.addWidget(self.start_date)
         row1.addWidget(self.start_time)
-        row1.addSpacing(14)
-        row1.addWidget(QLabel("End:"))
+        row1.addSpacing(8)
+        row1.addWidget(QLabel("End:", objectName="key"))
         row1.addWidget(self.end_date)
         row1.addWidget(self.end_time)
-        row1.addSpacing(14)
-        row1.addWidget(QLabel("Severity:"))
+        row1.addSpacing(8)
+        row1.addWidget(QLabel("Severity:", objectName="key"))
         row1.addWidget(self.severity_combo)
         row1.addStretch(1)
         card_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
-        row2.setSpacing(6)
-        row2.addWidget(QLabel("System ID:"))
+        row2.setSpacing(8)
+        row2.addWidget(QLabel("System:", objectName="key"))
         row2.addWidget(self.system_edit, 1)
-        row2.addSpacing(8)
-        row2.addWidget(QLabel("Run ID:"))
+        row2.addWidget(QLabel("Run:", objectName="key"))
         row2.addWidget(self.run_edit, 1)
-        row2.addSpacing(8)
-        row2.addWidget(QLabel("Volume:"))
+        row2.addWidget(QLabel("Volume:", objectName="key"))
         row2.addWidget(self.volume_edit, 1)
-        row2.addSpacing(8)
-        row2.addWidget(QLabel("Deed No.:"))
+        row2.addWidget(QLabel("Deed:", objectName="key"))
         row2.addWidget(self.deed_edit, 1)
         card_layout.addLayout(row2)
 
         actions = QHBoxLayout()
-        self.lbl_count = QLabel("0 entries", objectName="muted")
-        actions.addWidget(self.lbl_count, 1)
+        actions.setSpacing(8)
+        actions.addWidget(self.search_edit, 2)
         actions.addWidget(self.btn_filter)
+        actions.addWidget(self.btn_clear)
         actions.addWidget(self.btn_export_csv)
         actions.addWidget(self.btn_export_jsonl)
         card_layout.addLayout(actions)
         root.addWidget(card)
 
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels([
-            "Timestamp", "Level", "Category", "System ID", "Run ID", "Volume", "Deed", "Step", "Message"
+        self.loading_bar = LoadingIndicator("Querying centralized logs...")
+        root.addWidget(self.loading_bar)
+
+        meta_row = QHBoxLayout()
+        self.lbl_count = QLabel("0 matching log entry(s)", objectName="value")
+        self.lbl_meta = QLabel("", objectName="muted")
+        self.lbl_meta.setWordWrap(True)
+        meta_row.addWidget(self.lbl_count)
+        meta_row.addSpacing(14)
+        meta_row.addWidget(self.lbl_meta, 1)
+        root.addLayout(meta_row)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        table_container = QWidget()
+        tc_l = QVBoxLayout(table_container)
+        tc_l.setContentsMargins(0, 0, 0, 0)
+
+        self.table = DataTable([
+            "Timestamp", "Level", "Category", "System ID", "Run ID", "Volume", "Deed", "Step", "Message",
         ])
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setAlternatingRowColors(True)
-        self.table.setSortingEnabled(True)
-        self.table.verticalHeader().setDefaultSectionSize(26)
         header = self.table.horizontalHeader()
-        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
-        for col, width in enumerate((185, 75, 85, 85, 120, 155, 70, 140)):
+        for col, width in enumerate((180, 75, 85, 85, 115, 145, 65, 135)):
             self.table.setColumnWidth(col, width)
-        root.addWidget(self.table, 1)
+        tc_l.addWidget(self.table, 1)
+
+        self.empty_state = EmptyState(
+            "No logs match your filters",
+            "Adjust the time range, severity, or search text and click Apply Filters.",
+            "logs",
+            action_text="Clear Filters",
+            on_action=self.clear_filters,
+        )
+        self.empty_state.hide()
+        tc_l.addWidget(self.empty_state, 1)
+        splitter.addWidget(table_container)
+
+        detail_card = QFrame(objectName="card")
+        dc_l = QVBoxLayout(detail_card)
+        dc_l.setContentsMargins(14, 10, 14, 10)
+        dc_l.setSpacing(4)
+        dc_l.addWidget(QLabel("Log Entry Details", objectName="card_title"))
+        self.detail_view = QPlainTextEdit()
+        self.detail_view.setReadOnly(True)
+        self.detail_view.setMaximumHeight(120)
+        self.detail_view.setPlaceholderText("Select any log row above to inspect full details and message.")
+        dc_l.addWidget(self.detail_view)
+        splitter.addWidget(detail_card)
+        splitter.setStretchFactor(0, 4)
+        splitter.setStretchFactor(1, 1)
+        root.addWidget(splitter, 1)
 
         self.btn_filter.clicked.connect(self.refresh_async)
+        self.btn_clear.clicked.connect(self.clear_filters)
         self.btn_export_csv.clicked.connect(lambda: self.export_async("csv"))
         self.btn_export_jsonl.clicked.connect(lambda: self.export_async("jsonl"))
+        self.table.itemSelectionChanged.connect(self._on_row_selected)
 
-        QTimer.singleShot(50, self.refresh_async)
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._initial_query_started:
+            self._initial_query_started = True
+            QTimer.singleShot(0, self.refresh_async)
+
+    def clear_filters(self) -> None:
+        self.system_edit.clear()
+        self.run_edit.clear()
+        self.volume_edit.clear()
+        self.deed_edit.clear()
+        self.search_edit.clear()
+        self.severity_combo.setCurrentIndex(0)
+        self.refresh_async()
 
     def build_query(self) -> LogQuery:
         tz = datetime.now().astimezone().tzinfo
@@ -199,16 +285,28 @@ class LogViewerWidget(QWidget):
             b.setEnabled(not busy)
 
     def refresh_sync(self) -> None:
-        all_matches = self.log_service.query(self.build_query())
-        self._populate(all_matches[:MAX_DISPLAY_ROWS], total_count=len(all_matches))
+        q = self.build_query()
+        all_matches = self.log_service.query(q)
+        term = self.search_edit.text().strip().lower()
+        if term:
+            all_matches = [
+                e for e in all_matches
+                if term in (e.message or "").lower()
+                or term in (e.step or "").lower()
+                or term in (e.volume or "").lower()
+                or term in (e.deed or "").lower()
+            ]
+        self._populate(all_matches[:MAX_DISPLAY_ROWS], total_count=len(all_matches), query=q)
 
     def refresh_async(self) -> None:
         if self._busy:
             return
         self._set_busy(True)
-        self.lbl_count.setText("Loading centralized logs...")
+        self.loading_bar.start("Querying centralized logs...")
+        q = self.build_query()
+        self._pending_query = q
         thread = QThread(self)
-        worker = _LogQueryWorker(self.log_service, self.build_query())
+        worker = _LogQueryWorker(self.log_service, q, self.search_edit.text())
         worker.moveToThread(thread)
         pair = (thread, worker)
         self._threads.append(pair)
@@ -222,21 +320,39 @@ class LogViewerWidget(QWidget):
     def _on_logs_queried(self, payload) -> None:
         shown, total = payload
         self._set_busy(False)
-        self._populate(shown, total_count=total)
+        self.loading_bar.stop()
+        self._populate(shown, total_count=total, query=getattr(self, "_pending_query", None))
         for t, w in self._threads:
             if isinstance(w, _LogQueryWorker) and t.isRunning():
                 t.quit()
 
-    def _populate(self, entries: list[LogEntry], total_count: int | None = None) -> None:
+    def _populate(self, entries: list[LogEntry], total_count: int | None = None, query: LogQuery | None = None) -> None:
         self._entries = entries
         total = total_count if total_count is not None else len(entries)
         if total > len(entries):
             self.lbl_count.setText(
-                f"Showing newest {len(entries)} of {total} matching log entries (Export includes all {total})"
+                f"Showing newest {len(entries)} of {total} matching log entries"
             )
         else:
             self.lbl_count.setText(f"{total} matching log entry(s)")
 
+        tz_name = datetime.now().astimezone().tzname() or "Local"
+        if query and query.start_dt and query.end_dt:
+            rng = f"{query.start_dt.strftime('%Y-%m-%d %H:%M')} -> {query.end_dt.strftime('%Y-%m-%d %H:%M')} ({tz_name})"
+        else:
+            rng = f"All dates ({tz_name})"
+        exp_txt = f"  |  Last export: {self._last_exported_count} entry(s)" if self._last_exported_count is not None else ""
+        self.lbl_meta.setText(f"Range: {rng}{exp_txt}")
+
+        if not entries:
+            self.table.setRowCount(0)
+            self.table.hide()
+            self.empty_state.show()
+            self.detail_view.clear()
+            return
+
+        self.empty_state.hide()
+        self.table.show()
         was_sorting = self.table.isSortingEnabled()
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(entries))
@@ -248,8 +364,29 @@ class LogViewerWidget(QWidget):
             for c, val in enumerate(vals):
                 item = QTableWidgetItem(val)
                 item.setToolTip(val)
+                if c == 0:
+                    item.setData(Qt.ItemDataRole.UserRole, e)
+                elif c == 1 and e.level in _LEVEL_COLORS:
+                    item.setForeground(QColor(_LEVEL_COLORS[e.level]))
                 self.table.setItem(r, c, item)
         self.table.setSortingEnabled(was_sorting)
+
+    def _on_row_selected(self) -> None:
+        row = self.table.currentRow()
+        if row < 0:
+            self.detail_view.clear()
+            return
+        item = self.table.item(row, 0)
+        entry = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not isinstance(entry, LogEntry):
+            return
+        lines = [
+            f"Timestamp: {entry.timestamp}   |   Level: {entry.level}   |   Category: {entry.category}",
+            f"System: {entry.system_id or '-'}   |   Run ID: {entry.run_id or '-'}   |   Volume: {entry.volume or '-'}   |   Deed: {entry.deed or '-'}   |   Step: {entry.step or '-'}",
+            "",
+            entry.message or "",
+        ]
+        self.detail_view.setPlainText("\n".join(lines))
 
     def export_async(self, fmt: str, dest_override: Path | None = None) -> None:
         if self._busy:
@@ -267,9 +404,9 @@ class LogViewerWidget(QWidget):
 
         self._export_silent = dest_override is not None
         self._set_busy(True)
-        self.lbl_count.setText(f"Exporting logs to {dest.name}...")
+        self.loading_bar.start(f"Exporting logs to {dest.name}...")
         thread = QThread(self)
-        worker = _LogExportWorker(self.log_service, query, dest, fmt)
+        worker = _LogExportWorker(self.log_service, query, dest, fmt, self.search_edit.text())
         worker.moveToThread(thread)
         pair = (thread, worker)
         self._threads.append(pair)
@@ -282,6 +419,7 @@ class LogViewerWidget(QWidget):
     @Slot(object, str)
     def _on_logs_exported(self, res, err: str) -> None:
         self._set_busy(False)
+        self.loading_bar.stop()
         for t, w in self._threads:
             if isinstance(w, _LogExportWorker) and t.isRunning():
                 t.quit()
@@ -289,7 +427,10 @@ class LogViewerWidget(QWidget):
             self.lbl_count.setText(f"Export failed: {err}")
             QMessageBox.warning(self, APP_NAME, f"Export failed: {err}")
             return
+        self._last_exported_count = res.count
         self.lbl_count.setText(f"Exported {res.count} log entry(s) to {res.path.name}")
+        if self.on_toast and not getattr(self, "_export_silent", False):
+            self.on_toast("Logs Exported", f"Exported {res.count} entry(s) to {res.path.name}.", "success")
         if not getattr(self, "_export_silent", False):
             msg = (
                 f"Exported {res.count} log entry(s) to:\n{res.path}"

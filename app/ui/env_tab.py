@@ -24,6 +24,7 @@ from ..core.env_service import (
 )
 from ..core.paths import APP_NAME
 from ..core.safe_restart import RestartPhase, SafeRestartService
+from .components import SearchField
 
 SB = QMessageBox.StandardButton
 
@@ -56,6 +57,9 @@ class FieldRow:
     lock_badge: QLabel | None = None
     lock_btn: QPushButton | None = None
     touched_by_user: bool = False
+    group_name: str = ""
+    search_text: str = ""
+    row_widgets: tuple[QWidget, ...] = ()
 
     def current_value(self) -> str:
         if isinstance(self.widget, QCheckBox):
@@ -188,6 +192,25 @@ class AddEnvVarDialog(QDialog):
 class EnvTab(QWidget):
     """Editor tab for .env configuration with typed inputs, validation, and SYSTEM_ID protection."""
 
+    _GROUP_ORDER = (
+        "Portal Credentials",
+        "Automation Behavior",
+        "Processing Limits",
+        "CAPTCHA",
+        "AI / Gemini",
+        "Browser Configuration",
+        "Advanced Settings",
+    )
+    _GROUP_DESCRIPTIONS = {
+        "Portal Credentials": "Portal sign-in and system identity.",
+        "Automation Behavior": "Controls that affect how deeds and volumes are processed.",
+        "Processing Limits": "Limits, retry counts, and operation timeouts.",
+        "CAPTCHA": "Options for CAPTCHA assistance.",
+        "AI / Gemini": "Gemini model and response-cache settings.",
+        "Browser Configuration": "Chrome executable, profile, and debugging options.",
+        "Advanced Settings": "Paths and less commonly changed runtime options.",
+    }
+
     def __init__(
         self,
         env_service: EnvService,
@@ -205,6 +228,7 @@ class EnvTab(QWidget):
         self._schema: dict[str, FieldSpec] = {}
         self._rows: dict[str, FieldRow] = {}
         self._extra_keys: list[str] = []
+        self._group_headers: dict[str, QWidget] = {}
         self._tx_busy = False
         self._saving_in_progress = False
 
@@ -235,6 +259,13 @@ class EnvTab(QWidget):
         self.status_banner.setWordWrap(True)
         root.addWidget(self.status_banner)
 
+        filter_row = QHBoxLayout()
+        self.search_input = SearchField("Search settings by name or description...")
+        self.search_input.setMaximumWidth(460)
+        filter_row.addWidget(self.search_input)
+        filter_row.addStretch(1)
+        root.addLayout(filter_row)
+
         # Scrollable form card
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -250,6 +281,7 @@ class EnvTab(QWidget):
         root.addWidget(self.scroll, 1)
 
         self.chk_show_all.toggled.connect(self._on_toggle_show_all)
+        self.search_input.textChanged.connect(self._apply_search)
         self.btn_reload.clicked.connect(self._on_reload_clicked)
         self.btn_add.clicked.connect(self._on_add_clicked)
         self.btn_save.clicked.connect(self._on_save_clicked)
@@ -284,7 +316,35 @@ class EnvTab(QWidget):
         for k in self._extra_keys:
             if k not in keys:
                 keys.append(k)
-        return keys
+        grouped: dict[str, list[str]] = {name: [] for name in self._GROUP_ORDER}
+        for key in keys:
+            grouped[self._group_for_key(key)].append(key)
+        return [key for group in self._GROUP_ORDER for key in grouped[group]]
+
+    @staticmethod
+    def _group_for_key(key: str) -> str:
+        if key in {"PORTAL_USERNAME", "PORTAL_PASSWORD", "PORTAL_URL", "SYSTEM_ID"}:
+            return "Portal Credentials"
+        if key in {
+            "AUTO_SUBMIT", "ALLOW_REVIEW_SUBMIT", "LIST_ORDER", "RETRY_NEEDS_REVIEW",
+            "ONLY_VOLUMES", "DEED_NO", "CONTINUE_AFTER_DEED", "ON_VOLUME_FAILURE",
+        }:
+            return "Automation Behavior"
+        if key in {
+            "MAX_DEEDS", "MAX_VOLUMES", "MAX_FAILURES", "MAX_RELOGINS",
+            "VOLUME_ATTEMPTS", "NOT_FOUND_ATTEMPTS", "MAX_DEED_ATTEMPTS",
+            "SEARCH_INDEX_TIMEOUT_MS", "TIMEOUT_MS", "LOGIN_WAIT_SECONDS",
+            "LOGIN_ATTEMPTS", "PROCESSOR_TIMEOUT_SECONDS", "PROCESSOR_ATTEMPTS",
+            "THANA_FUZZY_MIN", "THANA_FUZZY_MARGIN",
+        }:
+            return "Processing Limits"
+        if key == "AUTO_CAPTCHA":
+            return "CAPTCHA"
+        if key.startswith("GEMINI_") or key in {"CACHE_PROMPT", "CACHE_HOURS"}:
+            return "AI / Gemini"
+        if key in {"DEBUG_PORT", "CHROME_PROFILE_DIR", "CHROME_PATH"}:
+            return "Browser Configuration"
+        return "Advanced Settings"
 
     def reload(self) -> None:
         self._extra_keys = []
@@ -321,10 +381,28 @@ class EnvTab(QWidget):
 
     def _rebuild_form(self) -> None:
         self._clear_form()
+        self._group_headers.clear()
         assert self._doc is not None
         keys = self._display_keys(self._doc, self._schema)
 
-        for row_idx, key in enumerate(keys):
+        row_idx = 0
+        current_group = ""
+        for key in keys:
+            group_name = self._group_for_key(key)
+            if group_name != current_group:
+                header = QWidget()
+                header_layout = QVBoxLayout(header)
+                header_layout.setContentsMargins(0, 10 if row_idx else 0, 0, 2)
+                header_layout.setSpacing(2)
+                title = QLabel(group_name, objectName="section_title")
+                description = QLabel(self._GROUP_DESCRIPTIONS[group_name], objectName="muted")
+                header_layout.addWidget(title)
+                header_layout.addWidget(description)
+                self.form_layout.addWidget(header, row_idx, 0, 1, 3)
+                self._group_headers[group_name] = header
+                current_group = group_name
+                row_idx += 1
+
             spec = self._schema.get(key)
             in_env = key in self._doc.values
             if in_env:
@@ -365,8 +443,6 @@ class EnvTab(QWidget):
             err_lbl.setWordWrap(True)
             err_lbl.hide()
 
-            self.form_layout.addWidget(key_lbl, row_idx, 0, Qt.AlignmentFlag.AlignVCenter)
-
             ctrl_wrap = QWidget()
             ctrl_box = QHBoxLayout(ctrl_wrap)
             ctrl_box.setContentsMargins(0, 0, 0, 0)
@@ -385,8 +461,16 @@ class EnvTab(QWidget):
             if lock_btn is not None:
                 ctrl_box.addWidget(lock_btn)
 
-            self.form_layout.addWidget(ctrl_wrap, row_idx, 1)
-            self.form_layout.addWidget(err_lbl, row_idx, 2)
+            row_host = QWidget()
+            row_layout = QGridLayout(row_host)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setHorizontalSpacing(14)
+            row_layout.setColumnStretch(1, 3)
+            row_layout.addWidget(key_lbl, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+            row_layout.addWidget(ctrl_wrap, 0, 1)
+            row_layout.addWidget(err_lbl, 0, 2)
+            row_layout.setColumnStretch(2, 0)
+            self.form_layout.addWidget(row_host, row_idx, 0, 1, 3)
 
             field_row = FieldRow(
                 key=key,
@@ -405,15 +489,40 @@ class EnvTab(QWidget):
                 lock_badge=lock_badge,
                 lock_btn=lock_btn,
                 touched_by_user=(key in self._extra_keys),
+                group_name=group_name,
+                search_text=" ".join(
+                    (key, spec.description if spec is not None else "")
+                ).casefold(),
+                row_widgets=(row_host,),
             )
             if default_btn is not None:
                 default_btn.clicked.connect(lambda _=False, r=field_row: self._reset_row_to_default(r))
             self._rows[key] = field_row
             self._wire_change_signals(field_row)
+            row_idx += 1
 
-        self.form_layout.setRowStretch(len(keys), 1)
+        self.no_search_results = QLabel("No settings match your search.", objectName="muted")
+        self.no_search_results.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.no_search_results.setMinimumHeight(72)
+        self.form_layout.addWidget(self.no_search_results, row_idx, 0, 1, 3)
+        self.form_layout.setRowStretch(row_idx + 1, 1)
         self.form_layout.setColumnStretch(1, 3)
         self.form_layout.setColumnStretch(2, 0)
+        self._apply_search(self.search_input.text())
+
+    def _apply_search(self, text: str = "") -> None:
+        term = text.strip().casefold()
+        visible_groups: set[str] = set()
+        for row in self._rows.values():
+            matches = not term or term in row.search_text or term in row.group_name.casefold()
+            for widget in row.row_widgets:
+                widget.setVisible(matches)
+            if matches:
+                visible_groups.add(row.group_name)
+        for name, header in self._group_headers.items():
+            header.setVisible(name in visible_groups)
+        if hasattr(self, "no_search_results"):
+            self.no_search_results.setVisible(not visible_groups)
 
     def _build_control(
         self,

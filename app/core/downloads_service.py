@@ -19,7 +19,7 @@ class PathSecurityError(DownloadsError):
 
 
 class DownloadsAuthError(DownloadsError):
-    """Raised when System Access Key is missing or invalid."""
+    """Raised when System or Master Access Key authorization is missing or invalid."""
 
 
 @dataclass
@@ -292,12 +292,13 @@ class DownloadsService:
         outcome: str,
         level: str = "INFO",
         error: str = "",
+        access_level: str = "SYSTEM",
     ) -> None:
         if not self.logger:
             return
         msg = (
             f"Downloads delete [{outcome}]: path={deleted_path} "
-            f"files={file_count} size={total_size} access_level=SYSTEM"
+            f"files={file_count} size={total_size} access_level={access_level}"
         )
         if error:
             msg += f" error={error}"
@@ -308,7 +309,7 @@ class DownloadsService:
             system_id=system_id,
             step="DownloadsDelete",
             extra={
-                "access_level": "SYSTEM",
+                "access_level": access_level,
                 "deleted_path": deleted_path,
                 "file_count": file_count,
                 "total_size_bytes": total_size,
@@ -322,18 +323,23 @@ class DownloadsService:
         access_session: AccessSession | None,
         system_id: str,
     ) -> DeleteResult:
-        """Delete validated items inside `downloads_dir` to Windows Recycle Bin using System Access Key."""
+        """Delete validated items inside `downloads_dir` using System or Master authorization."""
         sys_id = (system_id or "").strip()
-        if not sys_id:
+        is_master = access_session is not None and access_session.has(Level.MASTER)
+        if not sys_id and not is_master:
             self._audit("", str(targets), 0, 0, "denied_no_system_id", level="WARNING")
             raise DownloadsAuthError("SYSTEM_ID is not configured; cannot verify System Access Key.")
 
         if access_session is None or not access_session.has(Level.SYSTEM):
-            self._audit(sys_id, str(targets), 0, 0, "denied_locked", level="WARNING")
+            self._audit(
+                sys_id, str(targets), 0, 0, "denied_locked",
+                level="WARNING", access_level="MASTER" if is_master else "SYSTEM",
+            )
             raise DownloadsAuthError(
-                f"Deletion requires unlocking Downloads with the System Access Key for {sys_id}."
+                f"Deletion requires the System Access Key for {sys_id} or the Master Access Key."
             )
 
+        access_level = "MASTER" if is_master else "SYSTEM"
         summary = self.summarize_targets(targets)
         result = DeleteResult(total_files=summary.file_count, total_bytes=summary.total_bytes)
 
@@ -342,11 +348,17 @@ class DownloadsService:
             try:
                 self._trash_fn(str(target))
                 result.deleted.append(target)
-                self._audit(sys_id, str(target), item_files, item_bytes, "success", level="INFO")
+                self._audit(
+                    sys_id, str(target), item_files, item_bytes, "success",
+                    level="INFO", access_level=access_level,
+                )
             except Exception as exc:
                 err = str(exc)
                 result.failed.append((target, err))
-                self._audit(sys_id, str(target), item_files, item_bytes, "failure", level="ERROR", error=err)
+                self._audit(
+                    sys_id, str(target), item_files, item_bytes, "failure",
+                    level="ERROR", error=err, access_level=access_level,
+                )
 
         access_session.touch()
         return result

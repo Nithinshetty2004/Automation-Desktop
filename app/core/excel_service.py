@@ -15,6 +15,7 @@ from .files import (
     DEFAULT_BACKUP_LIMIT,
     atomic_replace_from_file,
     create_verified_backup,
+    list_backups,
 )
 
 _VALIDATOR_LOCK = threading.Lock()
@@ -272,3 +273,25 @@ class ExcelService:
                 f"(rows={result.row_count}); backup={backup_path.name if backup_path else 'none'}"
             )
         return backup_path, target, result
+
+    def list_excel_backups(self) -> list[dict]:
+        """Return backup metadata entries for worklist.xlsx and THANA_NO.xlsx sorted newest-first."""
+        out: list[dict] = []
+        for kind in (ExcelKind.WORKLIST, ExcelKind.THANA):
+            target = self.target_path(kind)
+            for bp in list_backups(target, self.backups_dir):
+                try:
+                    st = bp.stat()
+                    out.append({
+                        "kind": kind,
+                        "target_name": target.name,
+                        "path": bp,
+                        "filename": bp.name,
+                        "size_bytes": st.st_size,
+                        "created_at": st.st_mtime,
+                        "created_display": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+                    })
+                except OSError:
+                    continue
+        out.sort(key=lambda item: item["created_at"], reverse=True)
+        return out

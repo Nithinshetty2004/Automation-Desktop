@@ -3,8 +3,8 @@ import time
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QIcon, QTextCursor
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
-    QPlainTextEdit, QPushButton, QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMainWindow, QMessageBox,
+    QPlainTextEdit, QPushButton, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from ..core.access import AccessSession, LocalBackend
@@ -17,16 +17,25 @@ from ..core.env_service import EnvService
 from ..core.excel_service import ExcelService
 from ..core.log_retention import LogRetentionService
 from ..core.paths import APP_NAME, asset
+from ..core.preferences import PreferencesService, UserPreferences
 from ..core.safe_restart import RestartPhase, SafeRestartService, SafeRestartStatus
 from ..core.update_service import UpdateService, UpdateState, UpdateStatus
 from ..core.version_service import load_version_info
+from .components import NAV_ITEMS, Sidebar, ToastManager, TopBar
 from .deeds_tab import DeedsTab
 from .downloads_tab import DownloadsTab
 from .env_tab import EnvTab
 from .files_tab import FilesTab
 from .logs_tab import LogViewerWidget
 from .theme import STATE_STYLE
+from .theme.tokens import TEXT_SECONDARY
+from .theme.theme_manager import ThemeManager
 from .updates_tab import UpdatesTab
+from .pages.automation_page import AutomationPage
+from .pages.overview_page import OverviewPage
+from .pages.security_page import SecurityPage
+from .pages.settings_page import SettingsPage
+from .pages.terminal_page import TerminalPage
 
 SB = QMessageBox.StandardButton
 
@@ -448,6 +457,12 @@ class MainWindow(QMainWindow):
             controller=self.ctl,
             logger=self.logger,
         )
+        self.preferences_service = PreferencesService(self.ctl.paths.home)
+        self.preferences: UserPreferences = self.preferences_service.load()
+        self.theme_manager = ThemeManager(self.preferences.accent_color)
+        app = QApplication.instance()
+        if app is not None:
+            self.theme_manager.apply(app)
         self._updating_restarting = False
 
         self._last_applied_count = self.safe_restart.status().applied_count
@@ -456,33 +471,31 @@ class MainWindow(QMainWindow):
         self._prompted_timeout = False
 
         self.setWindowTitle(APP_NAME)
-        self.resize(1080, 720)
+        self.resize(1280, 760)
         icon = asset("icon.png")
         if icon.exists():
             self.setWindowIcon(QIcon(str(icon)))
 
-        central = QWidget()
-        outer = QVBoxLayout(central)
-        outer.setContentsMargins(16, 12, 16, 12)
-        outer.setSpacing(10)
-
-        head = QHBoxLayout()
-        if icon.exists():
-            logo = QLabel()
-            logo.setPixmap(QIcon(str(icon)).pixmap(36, 36))
-            head.addWidget(logo)
-        head.addWidget(QLabel(APP_NAME, objectName="title"))
         ver_info = load_version_info(home=self.ctl.paths.home)
-        ver_lbl = QLabel(f"v{ver_info.version}", objectName="muted")
-        head.addWidget(ver_lbl)
-        self.btn_about = QPushButton("About", objectName="small")
-        self.btn_about.clicked.connect(self._show_about_dialog)
-        head.addWidget(self.btn_about)
-        head.addStretch(1)
-        self.sys_label = QLabel("", objectName="muted")
-        head.addWidget(self.sys_label)
-        outer.addLayout(head)
+        central = QWidget(objectName="app_shell")
+        outer = QHBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
+        self.sidebar = Sidebar(
+            APP_NAME,
+            ver_info.version,
+            str(icon) if icon.exists() else "",
+            collapsed=self.preferences.sidebar_collapsed,
+        )
+        outer.addWidget(self.sidebar)
+
+        content = QWidget(objectName="page_container")
+        content_layout = QVBoxLayout(content)
+        content_layout.setContentsMargins(0, 0, 0, 0)
+        content_layout.setSpacing(0)
+        self.topbar = TopBar()
+        content_layout.addWidget(self.topbar)
         self.restart_banner = RestartBanner(
             on_cancel=self._on_cancel_restart,
             on_continue_wait=self._on_continue_waiting,
@@ -490,18 +503,55 @@ class MainWindow(QMainWindow):
             on_rollback=self._on_confirm_rollback,
             on_dismiss=self._on_dismiss_rollback,
         )
-        outer.addWidget(self.restart_banner)
+        content_layout.addWidget(self.restart_banner)
+        self.page_stack = QStackedWidget()
+        content_layout.addWidget(self.page_stack, 1)
+        outer.addWidget(content, 1)
+        self.setCentralWidget(central)
 
-        self.tabs = QTabWidget()
-        self.terminal = TerminalTab(self.ctl, log_service=self.log_service)
-        self.dashboard = DashboardTab(
+        self.toast_manager = ToastManager(self, on_history_changed=self._update_notification_count)
+        self.toast_manager.enabled = self.preferences.notifications_enabled
+        self.btn_about = self.topbar.btn_about
+        self.sys_label = self.topbar.sys_chip
+        self.topbar.about_clicked.connect(self._show_about_dialog)
+        self.topbar.security_clicked.connect(lambda: self.navigate_page("security"))
+        self.topbar.notifications_clicked.connect(self._show_notifications)
+        self.sidebar.page_selected.connect(self.navigate_page)
+        self.sidebar.collapsed_changed.connect(self._on_sidebar_collapsed)
+
+        self.logs_page = LogViewerWidget(self.log_service, on_toast=self.show_toast)
+        self.terminal = TerminalPage(
+            self.ctl,
+            log_service=self.log_service,
+            shared_log_viewer=self.logs_page,
+            on_open_logs=lambda: self.navigate_page("logs"),
+            follow_default=self.preferences.terminal_follow_output,
+            font_size=self.preferences.terminal_font_size,
+        )
+        self.dashboard = OverviewPage(
             self.ctl,
             self.refresh,
             safe_restart=self.safe_restart,
-            on_open_updates=lambda: self.tabs.setCurrentWidget(self.updates_tab),
+            deeds_service=self.deeds_service,
+            log_service=self.log_service,
+            env_service=self.env_service,
+            on_open_updates=lambda: self.navigate_page("updates"),
+            on_open_logs=lambda: self.navigate_page("logs"),
+            on_toast=self.show_toast,
+        )
+        self.automation_page = AutomationPage(
+            self.ctl,
+            self.refresh,
+            safe_restart=self.safe_restart,
+            env_service=self.env_service,
+            log_service=self.log_service,
+            on_open_env=lambda: self.navigate_page("env"),
+            on_toast=self.show_toast,
         )
         self.deeds_tab = DeedsTab(self.deeds_service)
-        self.downloads_tab = DownloadsTab(self.downloads_service, self.access_session, self.ctl)
+        self.downloads_tab = DownloadsTab(
+            self.downloads_service, self.access_session, self.ctl, on_toast=self.show_toast
+        )
         self.env_tab = EnvTab(
             env_service=self.env_service,
             safe_restart=self.safe_restart,
@@ -512,21 +562,42 @@ class MainWindow(QMainWindow):
             excel_service=self.excel_service,
             safe_restart=self.safe_restart,
             on_after_apply=self.refresh,
+            on_toast=self.show_toast,
+        )
+        self.security_page = SecurityPage(
+            self.access_session,
+            get_system_id=lambda: self.ctl.paths.system_id,
+            on_toast=self.show_toast,
         )
         self.updates_tab = UpdatesTab(
             update_service=self.update_service,
             on_request_app_close=self._close_for_update,
             on_status_changed=lambda _st: self.refresh(),
         )
-        self.tabs.addTab(self.dashboard, "Dashboard")
-        self.tabs.addTab(self.terminal, "Terminal")
-        self.tabs.addTab(self.deeds_tab, "Deeds")
-        self.tabs.addTab(self.downloads_tab, "Downloads")
-        self.tabs.addTab(self.env_tab, "Env")
-        self.tabs.addTab(self.files_tab, "Files")
-        self.tabs.addTab(self.updates_tab, "Updates")
-        outer.addWidget(self.tabs, 1)
-        self.setCentralWidget(central)
+        self.settings_page = SettingsPage(
+            self.preferences_service,
+            on_preferences_changed=self._apply_preferences,
+            app_info=f"{APP_NAME} {ver_info.version} (Build {ver_info.build_number})",
+        )
+        self.pages: dict[str, QWidget] = {
+            "overview": self.dashboard,
+            "automation": self.automation_page,
+            "deeds": self.deeds_tab,
+            "downloads": self.downloads_tab,
+            "terminal": self.terminal,
+            "logs": self.logs_page,
+            "files": self.files_tab,
+            "env": self.env_tab,
+            "updates": self.updates_tab,
+            "security": self.security_page,
+            "settings": self.settings_page,
+        }
+        for item in NAV_ITEMS:
+            self.page_stack.addWidget(self.pages[item.key])
+        self.navigate_page(self.preferences.last_page, persist=False)
+
+        self.deeds_tab.set_default_page_size(self.preferences.default_page_size)
+        self.sidebar.set_accent(self.preferences.accent_color)
 
         self.terminal.append(self.ctl.recent_output())
         self._tick_n = 0
@@ -535,7 +606,7 @@ class MainWindow(QMainWindow):
         self.timer.start(500)
         self.refresh()
 
-        if self.update_service.should_auto_check():
+        if self.preferences.auto_check_updates_on_start and self.update_service.should_auto_check():
             QTimer.singleShot(1500, lambda: self.updates_tab.check_updates_async(force=False))
 
     def _show_about_dialog(self):
@@ -550,6 +621,63 @@ class MainWindow(QMainWindow):
             f"Data Directory: {info.data_dir}\n"
             f"Updates Directory: {self.ctl.paths.updates_dir}",
         )
+
+    def navigate_page(self, key: str, persist: bool = True) -> None:
+        item = next((entry for entry in NAV_ITEMS if entry.key == key), None)
+        if item is None:
+            item = next(entry for entry in NAV_ITEMS if entry.key == "overview")
+        self.page_stack.setCurrentWidget(self.pages[item.key])
+        self.sidebar.set_active(item.key)
+        self.topbar.set_page(item.label, item.description)
+
+        if persist and self.preferences.last_page != item.key:
+            updated = UserPreferences(
+                **{**self.preferences.__dict__, "last_page": item.key}
+            )
+            try:
+                self.preferences = self.preferences_service.save(updated)
+            except OSError as exc:
+                QMessageBox.warning(self, APP_NAME, f"Could not save the last page preference: {exc}")
+
+    def _on_sidebar_collapsed(self, collapsed: bool) -> None:
+        if not hasattr(self, "settings_page"):
+            return
+        checkbox = self.settings_page.sidebar_collapsed
+        checkbox.blockSignals(True)
+        checkbox.setChecked(collapsed)
+        checkbox.blockSignals(False)
+        self.settings_page._update_dirty_state()
+
+    def _apply_preferences(self, prefs: UserPreferences) -> None:
+        self.preferences = prefs
+        self.theme_manager.set_accent(prefs.accent_color, QApplication.instance())
+        self.sidebar.set_accent(prefs.accent_color)
+        self.sidebar.set_collapsed(prefs.sidebar_collapsed, emit=False)
+        self.toast_manager.enabled = prefs.notifications_enabled
+        self.deeds_tab.set_default_page_size(prefs.default_page_size)
+        self.terminal.set_follow_default(prefs.terminal_follow_output)
+        self.terminal.set_terminal_font_size(prefs.terminal_font_size)
+        self.show_toast("Settings Saved", "Your desktop preferences have been saved.", "success")
+
+    def show_toast(self, title: str, message: str = "", level: str = "info") -> None:
+        self.toast_manager.show_toast(title, message, level)
+
+    def _update_notification_count(self) -> None:
+        if hasattr(self, "topbar") and hasattr(self, "toast_manager"):
+            self.topbar.notif_btn.setText(str(len(self.toast_manager.history)))
+
+    def _show_notifications(self) -> None:
+        items = self.toast_manager.history[:10]
+        if not items:
+            QMessageBox.information(self, APP_NAME, "There are no recent notifications.")
+            return
+        lines = [f"{item.timestamp}  {item.title}: {item.message}" for item in items]
+        QMessageBox.information(self, "Recent Notifications", "\n\n".join(lines))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "toast_manager"):
+            self.toast_manager.reposition()
 
     def _close_for_update(self):
         self._updating_restarting = True
@@ -635,9 +763,32 @@ class MainWindow(QMainWindow):
         ust = self.update_service.status()
 
         self.dashboard.refresh(snap, restart_status=rst, update_status=ust)
+        self.automation_page.refresh(snap, restart_status=rst)
         self.restart_banner.update_status(rst)
         self.downloads_tab.sync_access_state(snap.system_id)
-        self.sys_label.setText(f"System {snap.system_id}" if snap.system_id else "")
+        self.security_page.refresh()
+
+        worker_label, worker_tone = STATE_STYLE.get(snap.state.value, ("Stopped", TEXT_SECONDARY))
+        if rst.phase in (RestartPhase.STOPPING, RestartPhase.APPLYING, RestartPhase.MONITORING_STARTUP):
+            worker_label, worker_tone = "Restart pending", "info"
+        elif snap.state == RunState.STOPPED and snap.exit_code not in (None, 0):
+            worker_label, worker_tone = "Error", "error"
+        access_info = self.access_session.session_info()
+        lock_label = (
+            "Master Access" if access_info["has_master"]
+            else "Unlocked" if access_info["active"]
+            else "Locked"
+        )
+        self.topbar.set_status(
+            worker_label,
+            worker_tone,
+            snap.system_id,
+            lock_label,
+            bool(access_info["active"]),
+            len(self.toast_manager.history),
+        )
+        ver_info = load_version_info(home=self.ctl.paths.home)
+        self.sidebar.update_footer(snap.system_id, worker_label, lock_label, ver_info.version)
 
         tx_busy = rst.phase == RestartPhase.APPLYING
         self.env_tab.set_transaction_busy(tx_busy)
@@ -717,7 +868,9 @@ class MainWindow(QMainWindow):
         self.retention_service.stop()
         self.crops_cleanup.shutdown()
         self.deeds_tab.shutdown()
+        self.automation_page.shutdown()
         self.terminal.shutdown()
+        self.logs_page.shutdown()
         self.files_tab.shutdown()
         self.updates_tab.shutdown()
         self.safe_restart.shutdown()

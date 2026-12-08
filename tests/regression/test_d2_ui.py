@@ -73,14 +73,71 @@ class D2UiTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_tabs_and_typed_controls(self):
-        tab_names = [self.win.tabs.tabText(i) for i in range(self.win.tabs.count())]
-        self.assertEqual(tab_names, ["Dashboard", "Terminal", "Deeds", "Downloads", "Env", "Files", "Updates"])
+        nav_keys = [
+            "overview", "automation", "deeds", "downloads", "terminal", "logs",
+            "files", "env", "updates", "security", "settings",
+        ]
+        self.assertEqual(list(self.win.pages), nav_keys)
+        self.win.sidebar.buttons["automation"].click()
+        self.assertIs(self.win.page_stack.currentWidget(), self.win.automation_page)
+        self.win.sidebar.buttons["overview"].click()
+        self.assertIs(self.win.page_stack.currentWidget(), self.win.dashboard)
 
         rows = self.win.env_tab._rows
         self.assertIsInstance(rows["AUTO_SUBMIT"].widget, QCheckBox)
         self.assertIsInstance(rows["MAX_DEEDS"].widget, QLineEdit)
         self.assertIsInstance(rows["ON_VOLUME_FAILURE"].widget, QComboBox)
         self.assertIsInstance(rows["ONLY_VOLUMES"].widget, QLineEdit)
+
+    def test_settings_are_saved_as_user_preferences_and_applied(self):
+        settings = self.win.settings_page
+        settings.accent_combo.setCurrentIndex(settings.accent_combo.findData("#4F46E5"))
+        settings.sidebar_collapsed.setChecked(True)
+        settings.page_size.setCurrentIndex(settings.page_size.findData(100))
+        settings.terminal_font.setValue(12)
+        settings.save()
+
+        saved = self.win.preferences_service.load()
+        self.assertEqual(saved.accent_color, "#4F46E5")
+        self.assertTrue(saved.sidebar_collapsed)
+        self.assertEqual(saved.default_page_size, 100)
+        self.assertEqual(saved.terminal_font_size, 12)
+        self.assertTrue(self.win.sidebar.is_collapsed)
+        self.assertEqual(self.win.deeds_tab._page_size, 100)
+        self.assertNotIn("accent_color", (self.home / ".env").read_text(encoding="utf-8"))
+
+    def test_security_page_master_unlock_and_manual_lock(self):
+        page = self.win.security_page
+        with mock.patch(
+            "app.ui.pages.security_page.QInputDialog.getText",
+            return_value=("MAST-AAAA-BBBB-CCCC", True),
+        ):
+            page.btn_master.click()
+        self.assertTrue(self.session.has(access.Level.MASTER))
+        self.assertTrue(self.session.has(access.Level.ADMIN))
+        self.assertTrue(self.session.has(access.Level.SYSTEM))
+        self.assertIn("all Downloads folders", page.fields["levels"].text())
+
+        page.btn_lock.click()
+        self.assertFalse(self.session.session_info()["active"])
+        self.assertEqual(page.status_badge.text(), "Locked")
+
+    def test_environment_settings_are_grouped_searchable_and_preserve_hidden_edits(self):
+        env = self.win.env_tab
+        self.assertEqual(env._rows["PORTAL_USERNAME"].group_name, "Portal Credentials")
+        self.assertEqual(env._rows["MAX_DEEDS"].group_name, "Processing Limits")
+        self.assertEqual(env._rows["GEMINI_API_KEY"].group_name, "AI / Gemini")
+
+        env._rows["MAX_DEEDS"].widget.setText("88")
+        env.search_input.setText("portal login username")
+        self.assertFalse(env._rows["PORTAL_USERNAME"].row_widgets[0].isHidden())
+        self.assertTrue(env._rows["MAX_DEEDS"].row_widgets[0].isHidden())
+        self.assertFalse(env._group_headers["Portal Credentials"].isHidden())
+        self.assertTrue(env._group_headers["Processing Limits"].isHidden())
+
+        with mock.patch("app.ui.env_tab.EnvPreviewDialog.exec", return_value=QDialog.DialogCode.Accepted):
+            env.btn_save.click()
+        self.assertEqual(self.win.env_service.load().values["MAX_DEEDS"], "88")
 
     def test_secret_masking_and_reveal(self):
         pw_row = self.win.env_tab._rows["PORTAL_PASSWORD"]
@@ -269,7 +326,7 @@ class D2UiTests(unittest.TestCase):
                         return
             QTimer.singleShot(25, _click_yes)
 
-        self.win.tabs.setCurrentWidget(self.win.files_tab)
+        self.win.navigate_page("files")
         self.win.show()
         with mock.patch.object(self.win.files_tab, "_handle_validation_result", side_effect=_spy_handler):
             QTimer.singleShot(25, _click_yes)

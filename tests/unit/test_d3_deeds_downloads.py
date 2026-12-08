@@ -185,6 +185,23 @@ class DownloadsServiceTests(unittest.TestCase):
         for entry in audit_logs:
             self.assertNotIn("KEY1-AAAA-BBBB", entry.message)
 
+    def test_master_key_allows_nested_folder_deletion_without_system_id(self):
+        nested = self.downloads / "archive" / "year" / "deeds"
+        nested.mkdir(parents=True)
+        (nested / "record.pdf").write_bytes(b"record")
+        self.assertTrue(
+            self.session.unlock(access.Level.SYSTEM, "MAST-AAAA-BBBB-CCCC")
+        )
+        self.assertTrue(self.session.has(access.Level.MASTER))
+        self.assertTrue(self.session.has(access.Level.ADMIN))
+
+        result = self.svc.delete_items(["archive/year/deeds"], self.session, "")
+
+        self.assertEqual(result.deleted, [nested.resolve()])
+        self.assertEqual(self.trashed, [nested.resolve()])
+        audit_logs = self.logger.service.query(LogQuery(search="Downloads delete"))
+        self.assertTrue(any("access_level=MASTER" in entry.message for entry in audit_logs))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

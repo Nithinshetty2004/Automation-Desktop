@@ -1,6 +1,6 @@
 {
-  "repository": "",
-  "manifest_url": "",
+  "repository": "Nithinshetty2004/Automation-Desktop",
+  "manifest_url": "https://github.com/Nithinshetty2004/Automation-Desktop/releases/latest/download/latest.json",
   "expected_publisher": "",
   "require_signature": false,
   "auto_check": true,

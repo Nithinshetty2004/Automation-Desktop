@@ -85,3 +85,28 @@ class AccessSession:
 
     def lock(self):
         self._levels.clear()
+
+    def session_info(self) -> dict:
+        self._expire()
+        if not self._levels:
+            return {
+                "active": False,
+                "levels": set(),
+                "has_admin": False,
+                "has_system": False,
+                "has_master": False,
+                "remaining_seconds": 0,
+                "timeout_seconds": int(self._timeout),
+            }
+        elapsed = max(0.0, self._clock() - self._last)
+        remaining = max(0, int(self._timeout - elapsed))
+        has_master = Level.MASTER in self._levels
+        return {
+            "active": True,
+            "levels": set(self._levels),
+            "has_admin": has_master or Level.ADMIN in self._levels,
+            "has_system": has_master or Level.SYSTEM in self._levels,
+            "has_master": has_master,
+            "remaining_seconds": remaining,
+            "timeout_seconds": int(self._timeout),
+        }

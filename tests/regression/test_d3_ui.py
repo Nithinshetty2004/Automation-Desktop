@@ -118,6 +118,38 @@ class D3UiTests(unittest.TestCase):
             dl.btn_delete.click()
         self.assertEqual(len(trashed), 1)
 
+    def test_master_key_unlocks_all_nested_download_folders(self):
+        nested = self.home / "downloads" / "deed_1896_1980_vol1" / "archive"
+        nested.mkdir()
+        (nested / "record.pdf").write_bytes(b"%PDF")
+
+        env_file = self.home / ".env"
+        env_file.write_text(
+            env_file.read_text(encoding="utf-8").replace("SYSTEM_ID=SYS-01\n", ""),
+            encoding="utf-8",
+        )
+        dl = self.win.downloads_tab
+        with mock.patch(
+            "app.ui.downloads_tab.QInputDialog.getText",
+            return_value=("MAST-AAAA-BBBB-CCCC", True),
+        ) as prompt:
+            dl.btn_unlock.click()
+        self.assertIn("Master Access Key", prompt.call_args.args[2])
+        self.assertTrue(self.session.has(access.Level.MASTER))
+        self.assertIn("Master", dl.lock_badge.text())
+
+        dl.navigate_to("deed_1896_1980_vol1/archive")
+        dl.table.selectRow(0)
+        self.assertTrue(dl.btn_delete.isEnabled())
+        trashed = []
+        self.win.downloads_service._trash_fn = lambda p: trashed.append(p)
+        with mock.patch(
+            "app.ui.downloads_tab.QMessageBox.question",
+            return_value=QMessageBox.StandardButton.Yes,
+        ):
+            dl.btn_delete.click()
+        self.assertEqual(len(trashed), 1)
+
     def test_dashboard_mode_env_deed_no_and_log_viewer_export(self):
         self.assertEqual(self.win.dashboard.fields["mode"].text(), "Normal Worklist")
         self.assertEqual(self.win.dashboard.fields["selected_deed"].text(), "-")

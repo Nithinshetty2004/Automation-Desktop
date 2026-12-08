@@ -1,15 +1,18 @@
+from __future__ import annotations
+
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
-    QPushButton, QVBoxLayout, QWidget,
+    QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QMessageBox, QScrollArea, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..core.controller import RunState
 from ..core.excel_service import ExcelFileInfo, ExcelKind, ExcelService, ExcelValidationResult
 from ..core.paths import APP_NAME
 from ..core.safe_restart import RestartPhase, SafeRestartService
+from .components import ActionButton, DataTable, EmptyState, LoadingIndicator, SectionHeader, StatusBadge
 
 SB = QMessageBox.StandardButton
 
@@ -72,12 +75,8 @@ class ExcelCard(QFrame):
         head_text.addWidget(desc)
         head.addLayout(head_text, 1)
 
-        self.btn_refresh = QPushButton("Refresh")
-        self.btn_upload = QPushButton("Upload .xlsx...", objectName="primary")
-        self.btn_refresh.clicked.connect(on_refresh)
-        self.btn_upload.clicked.connect(lambda: on_upload(self.kind))
-        head.addWidget(self.btn_refresh)
-        head.addWidget(self.btn_upload)
+        self.status_pill = StatusBadge("Missing", "neutral")
+        head.addWidget(self.status_pill)
         root.addLayout(head)
 
         grid = QGridLayout()
@@ -88,8 +87,8 @@ class ExcelCard(QFrame):
             ("filename", "Filename"),
             ("size", "Size"),
             ("modified", "Last modified"),
-            ("rows", "Row count"),
-            ("status", "Status"),
+            ("rows", "Record count"),
+            ("status", "Validation status"),
         ]
         for idx, (key, label_text) in enumerate(rows):
             k = QLabel(label_text, objectName="key")
@@ -107,12 +106,28 @@ class ExcelCard(QFrame):
         self.error_lbl.hide()
         root.addWidget(self.error_lbl)
 
+        btn_row = QHBoxLayout()
+        self.btn_refresh = ActionButton("Refresh", "secondary", "updates", parent=self)
+        self.btn_upload = ActionButton("Upload Replacement .xlsx...", "primary", parent=self)
+        self.btn_refresh.clicked.connect(on_refresh)
+        self.btn_upload.clicked.connect(lambda: on_upload(self.kind))
+        btn_row.addWidget(self.btn_refresh)
+        btn_row.addWidget(self.btn_upload)
+        btn_row.addStretch(1)
+        root.addLayout(btn_row)
+
     def set_info(self, info: ExcelFileInfo) -> None:
         self.fields["filename"].setText(info.filename)
         self.fields["size"].setText(info.size_display)
         self.fields["modified"].setText(info.modified_display)
         self.fields["rows"].setText(str(info.row_count) if info.row_count is not None else "Unavailable")
         self.fields["status"].setText(info.status_note or "-")
+        if not info.exists:
+            self.status_pill.set_status("Missing", "neutral")
+        elif info.row_count is not None:
+            self.status_pill.set_status("Valid", "success")
+        else:
+            self.status_pill.set_status("Warning", "warning")
 
     def set_feedback(self, message: str, is_error: bool = False) -> None:
         if not message:
@@ -130,52 +145,117 @@ class ExcelCard(QFrame):
         self.btn_refresh.setEnabled(not busy)
 
 
+def _fmt_size(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n / (1024 * 1024):.2f} MB"
+
+
 class FilesTab(QWidget):
-    """Tab for inspecting, validating, backing up, and replacing worklist.xlsx and THANA_NO.xlsx."""
+    """Page for Worklist/Thana Excel management, validation, Safe Restart replacement, and backup restore."""
 
     def __init__(
         self,
         excel_service: ExcelService,
         safe_restart: SafeRestartService,
         on_after_apply=None,
+        on_toast=None,
     ):
         super().__init__()
         self.excel_service = excel_service
         self.safe_restart = safe_restart
         self.on_after_apply = on_after_apply
+        self.on_toast = on_toast
 
         self._tx_busy = False
         self._op_busy = False
         self._active_threads: list[tuple[QThread, QObject]] = []
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+
+        content = QWidget()
+        root = QVBoxLayout(content)
+        root.setContentsMargins(20, 16, 20, 20)
         root.setSpacing(14)
+
+        self.loading_bar = LoadingIndicator("Validating Excel workbook...")
+        root.addWidget(self.loading_bar)
 
         self.progress_lbl = QLabel("", objectName="muted")
         self.progress_lbl.setWordWrap(True)
+        self.progress_lbl.hide()
+        root.addWidget(self.progress_lbl)
 
         self.cards: dict[ExcelKind, ExcelCard] = {
             ExcelKind.WORKLIST: ExcelCard(
                 ExcelKind.WORKLIST,
                 "Worklist (worklist.xlsx)",
-                "Volume queue validated using worklist.py before replacing the active worklist.",
+                "Normalized to worklist.xlsx and validated using worklist.py before replacing.",
                 on_upload=self.start_upload_dialog,
                 on_refresh=self.refresh_async,
             ),
             ExcelKind.THANA: ExcelCard(
                 ExcelKind.THANA,
                 "Thana Data (THANA_NO.xlsx)",
-                "SRO / Circle / Thana / Village lookup validated using thana.py before replacing.",
+                "Normalized to THANA_NO.xlsx and validated using thana.py before replacing.",
                 on_upload=self.start_upload_dialog,
                 on_refresh=self.refresh_async,
             ),
         }
 
-        root.addWidget(self.cards[ExcelKind.WORKLIST])
-        root.addWidget(self.cards[ExcelKind.THANA])
-        root.addWidget(self.progress_lbl)
-        root.addStretch(1)
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(14)
+        cards_row.addWidget(self.cards[ExcelKind.WORKLIST], 1)
+        cards_row.addWidget(self.cards[ExcelKind.THANA], 1)
+        root.addLayout(cards_row)
+
+        # Backups Card
+        bak_card = QFrame(objectName="card")
+        bl = QVBoxLayout(bak_card)
+        bl.setContentsMargins(18, 16, 18, 16)
+        bl.setSpacing(10)
+
+        bak_head = SectionHeader(
+            "Workbook Backups",
+            "Automatic verified backups created prior to replacements (select a backup to restore)",
+        )
+        self.btn_refresh_bak = ActionButton("Refresh", "small", "updates", parent=self)
+        self.btn_restore_bak = ActionButton("Restore Backup...", "secondary", parent=self)
+        self.btn_restore_bak.setEnabled(False)
+        bak_head.add_action(self.btn_refresh_bak)
+        bak_head.add_action(self.btn_restore_bak)
+        bl.addWidget(bak_head)
+
+        self.bak_table = DataTable(["Backup File", "Target Workbook", "Size", "Created Time"])
+        self.bak_table.setMinimumHeight(180)
+        self.bak_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for c, w in ((1, 140), (2, 100), (3, 165)):
+            self.bak_table.setColumnWidth(c, w)
+        bl.addWidget(self.bak_table, 1)
+
+        self.bak_empty = EmptyState(
+            "No workbook backups yet",
+            "Backups of worklist.xlsx and THANA_NO.xlsx are created automatically before replacements.",
+            "files",
+        )
+        self.bak_empty.hide()
+        bl.addWidget(self.bak_empty)
+        root.addWidget(bak_card, 1)
+
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+
+        self.btn_refresh_bak.clicked.connect(self._refresh_backups)
+        self.btn_restore_bak.clicked.connect(self._restore_selected_backup)
+        self.bak_table.itemSelectionChanged.connect(
+            lambda: self.btn_restore_bak.setEnabled((not (self._tx_busy or self._op_busy)) and self.bak_table.currentRow() >= 0)
+        )
 
         self.refresh_sync()
 
@@ -183,6 +263,7 @@ class FilesTab(QWidget):
         busy = self._tx_busy or self._op_busy
         for card in self.cards.values():
             card.set_busy(busy)
+        self.btn_restore_bak.setEnabled((not busy) and self.bak_table.currentRow() >= 0)
 
     def set_transaction_busy(self, busy: bool) -> None:
         self._tx_busy = busy
@@ -192,13 +273,49 @@ class FilesTab(QWidget):
         for kind in (ExcelKind.WORKLIST, ExcelKind.THANA):
             info = self.excel_service.inspect_current(kind)
             self.cards[kind].set_info(info)
+        self._refresh_backups()
+
+    def _refresh_backups(self) -> None:
+        items = self.excel_service.list_excel_backups()
+        if not items:
+            self.bak_table.setRowCount(0)
+            self.bak_table.hide()
+            self.bak_empty.show()
+            return
+        self.bak_empty.hide()
+        self.bak_table.show()
+        self.bak_table.setSortingEnabled(False)
+        self.bak_table.setRowCount(len(items))
+        for r, entry in enumerate(items):
+            vals = [
+                entry["filename"],
+                entry["target_name"],
+                _fmt_size(entry["size_bytes"]),
+                entry["created_display"],
+            ]
+            for c, val in enumerate(vals):
+                it = QTableWidgetItem(val)
+                if c == 0:
+                    it.setData(Qt.ItemDataRole.UserRole, entry)
+                self.bak_table.setItem(r, c, it)
+        self.bak_table.setSortingEnabled(True)
+
+    def _restore_selected_backup(self) -> None:
+        row = self.bak_table.currentRow()
+        if row < 0:
+            return
+        item = self.bak_table.item(row, 0)
+        entry = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not isinstance(entry, dict):
+            return
+        self.upload_file(entry["kind"], entry["path"])
 
     def refresh_async(self) -> None:
         if self._op_busy:
             return
         self._op_busy = True
         self._update_controls()
-        self.progress_lbl.setText("Inspecting current Excel files...")
+        self.loading_bar.start("Inspecting current Excel files...")
 
         thread = QThread(self)
         worker = _InspectWorker(self.excel_service)
@@ -215,6 +332,8 @@ class FilesTab(QWidget):
     def _on_inspected(self, infos: dict) -> None:
         for kind, info in infos.items():
             self.cards[kind].set_info(info)
+        self._refresh_backups()
+        self.loading_bar.stop()
         self.progress_lbl.setText("")
         self._op_busy = False
         self._update_controls()
@@ -257,17 +376,18 @@ class FilesTab(QWidget):
         kind = ExcelKind(kind)
         source_path = Path(source_path)
 
-        # Reject non-.xlsx quickly before spawning thread
         if source_path.suffix.lower() != ".xlsx":
             msg = f"Unsupported file type '{source_path.suffix or '(none)'}'. Only .xlsx files are supported."
             self.cards[kind].set_feedback(msg, is_error=True)
+            if self.on_toast:
+                self.on_toast("Invalid Excel File", msg, "error")
             QMessageBox.warning(self, APP_NAME, msg)
             return
 
         self._op_busy = True
         self._update_controls()
         self.cards[kind].set_feedback("")
-        self.progress_lbl.setText(f"Validating {source_path.name} against {kind.value} rules...")
+        self.loading_bar.start(f"Validating {source_path.name} against {kind.value} rules...")
 
         thread = QThread(self)
         worker = _ValidateWorker(self.excel_service, kind, source_path)
@@ -282,6 +402,7 @@ class FilesTab(QWidget):
 
     @Slot(object)
     def _on_validated(self, result: ExcelValidationResult) -> None:
+        self.loading_bar.stop()
         self.progress_lbl.setText("")
         self._op_busy = False
         self._update_controls()
@@ -294,6 +415,8 @@ class FilesTab(QWidget):
         card = self.cards[result.kind]
         if not result.valid:
             card.set_feedback(f"Validation failed: {result.error}", is_error=True)
+            if self.on_toast:
+                self.on_toast("Excel Validation Failed", result.error, "error")
             QMessageBox.warning(
                 self,
                 APP_NAME,
@@ -349,15 +472,15 @@ class FilesTab(QWidget):
 
         if apply_result.applied_immediately:
             self.refresh_sync()
-            card.set_feedback(
-                f"Replaced {result.target_filename} ({result.row_count} rows). Backup verified.",
-                is_error=False,
-            )
+            msg = f"Replaced {result.target_filename} ({result.row_count} rows). Backup verified."
+            card.set_feedback(msg, is_error=False)
+            if self.on_toast:
+                self.on_toast("File Replaced", msg, "success")
         else:
-            card.set_feedback(
-                f"Validated ({result.row_count} rows) and queued for Safe Restart.",
-                is_error=False,
-            )
+            msg = f"Validated ({result.row_count} rows) and queued for Safe Restart."
+            card.set_feedback(msg, is_error=False)
+            if self.on_toast:
+                self.on_toast("Queued for Safe Restart", msg, "info")
 
         if self.on_after_apply:
             self.on_after_apply()
