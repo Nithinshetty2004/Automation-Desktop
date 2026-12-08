@@ -209,7 +209,10 @@ KNOWN_SPECS: dict[str, FieldSpec] = {
     "PROCESSOR_TIMEOUT_SECONDS": FieldSpec("PROCESSOR_TIMEOUT_SECONDS", FieldType.INT, default="300", min_value=1, allow_empty=False),
     "PROCESSOR_ATTEMPTS": FieldSpec("PROCESSOR_ATTEMPTS", FieldType.INT, default="2", min_value=1, allow_empty=False),
     "PROCESSOR_PYTHON": FieldSpec("PROCESSOR_PYTHON", FieldType.STR, default=""),
-    "GEMINI_API_KEY": FieldSpec("GEMINI_API_KEY", FieldType.STR, is_secret=True),
+    "GEMINI_API_KEY": FieldSpec(
+        "GEMINI_API_KEY", FieldType.STR, is_secret=True, protected_level=Level.SYSTEM,
+        description="Gemini API key (System or Master access key required to reveal, copy, modify, or clear an existing key)",
+    ),
     "GEMINI_MODEL": FieldSpec("GEMINI_MODEL", FieldType.STR, default="gemini-3.8-flash"),
     "CACHE_PROMPT": FieldSpec("CACHE_PROMPT", FieldType.BOOL, default="true"),
     "CACHE_HOURS": FieldSpec("CACHE_HOURS", FieldType.FLOAT, default="1", min_value=0.001, allow_empty=False),
@@ -621,6 +624,17 @@ class EnvService:
                 if self.access_session is None or not self.access_session.has(Level.ADMIN):
                     raise AuthorizationError(
                         "SYSTEM_ID is locked. Unlock with an Admin Access Code or Master Access Key to change it."
+                    )
+            elif ch.key == "GEMINI_API_KEY":
+                old_nonempty = bool((ch.old_value or "").strip())
+                new_nonempty = ch.new_value is not None and bool(str(ch.new_value).strip())
+                # First-time adding (currently empty/unset -> non-empty) is permitted without unlock.
+                if not old_nonempty and new_nonempty:
+                    continue
+                if self.access_session is None or not self.access_session.has(Level.SYSTEM):
+                    raise AuthorizationError(
+                        "GEMINI_API_KEY is protected. Unlock with the System Access Key or Master Access Key "
+                        "to modify, replace, or clear it."
                     )
 
     def prepare_save(

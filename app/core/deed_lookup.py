@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from state import volume_signature
+from automation_engine.state import volume_signature
 
 
 class DeedLookupError(ValueError):

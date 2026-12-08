@@ -6,10 +6,15 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from util import log
+
+from app.core.paths import Paths, home_dir, is_frozen, processor_command
+from .util import log
+
+_PATHS = Paths()
 LEGACY_FALLBACK = os.getenv("LEGACY_JSON_FALLBACK", "true").strip().lower() in ("1", "true", "yes")
-PROCESSOR_DIR = Path(os.getenv("PROCESSOR_DIR", "data_process")).resolve()
-RETURNED_DIR = Path(os.getenv("RETURNED_DIR", "returned_data"))
+_RAW_RET = os.getenv("RETURNED_DIR", "returned_data").strip() or "returned_data"
+RETURNED_DIR = Path(_RAW_RET) if Path(_RAW_RET).is_absolute() else (home_dir() / _RAW_RET)
+PROCESSOR_OUTPUT_DIR = _PATHS.processor_output_dir
 TIMEOUT_S = int(os.getenv("PROCESSOR_TIMEOUT_SECONDS", "300"))
 ATTEMPTS = int(os.getenv("PROCESSOR_ATTEMPTS", "2"))
 
@@ -25,15 +30,13 @@ class ExtractionError(RuntimeError):
     pass
 
 
-def _python():
-    configured = os.getenv("PROCESSOR_PYTHON")
+def _processor_cmd(pdf: Path) -> list[str]:
+    if is_frozen():
+        return processor_command("--input", str(pdf.resolve()))
+    configured = os.getenv("PROCESSOR_PYTHON", "").strip()
     if configured:
-        return configured
-    for rel in (".venv/Scripts/python.exe", ".venv/bin/python"):
-        candidate = PROCESSOR_DIR / rel
-        if candidate.exists():
-            return str(candidate)
-    return sys.executable
+        return [configured, "-m", "app.main", "--processor", "--input", str(pdf.resolve())]
+    return processor_command("--input", str(pdf.resolve()))
 
 
 def _text(value):
@@ -150,7 +153,7 @@ def adopt_legacy(target):
         return True
     if not LEGACY_FALLBACK:
         return False
-    for src_dir in (RETURNED_DIR, PROCESSOR_DIR / "output"):
+    for src_dir in (RETURNED_DIR, PROCESSOR_OUTPUT_DIR):
         src = src_dir / target.name
         if src.exists() and src.stat().st_size > 0:
             tmp = target.with_suffix(".json.tmp")
@@ -178,14 +181,18 @@ def ensure_extracted(folder):
     pdf = folder / f"{stem}.pdf"
     if not pdf.exists():
         raise ExtractionError(f"PDF not found: {pdf}")
-    script = PROCESSOR_DIR / "data_processor.py"
-    if not script.exists():
-        raise ExtractionError(f"Processor not found: {script}")
 
-    env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    home = home_dir()
+    env = {
+        **os.environ,
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "AUTOMATION_HOME": str(home),
+    }
     last_error = "unknown"
-    crops_dir = PROCESSOR_DIR / "crops"
+    crops_dir = Paths(home).crops_dir
     lock_file = crops_dir / f".active_{stem}.lock"
+    cmd = _processor_cmd(pdf)
 
     for attempt in range(1, ATTEMPTS + 1):
         target.unlink(missing_ok=True)
@@ -197,8 +204,8 @@ def ensure_extracted(folder):
                 encoding="utf-8",
             )
             result = subprocess.run(
-                [_python(), str(script), "--input", str(pdf.resolve())],
-                cwd=PROCESSOR_DIR, env=env, capture_output=True, text=True,
+                cmd,
+                cwd=home, env=env, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:

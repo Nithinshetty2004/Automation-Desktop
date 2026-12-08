@@ -8,13 +8,22 @@ from pathlib import Path
 from dotenv import load_dotenv
 from openpyxl import load_workbook
 
-from util import log
+from app.core.paths import home_dir
+from ..util import log
 
-load_dotenv(Path(__file__).resolve().parent / ".env")
+_HOME = home_dir()
+load_dotenv(_HOME / ".env")
 
-THANA_FILE = Path(os.getenv("THANA_FILE", "THANA_NO.xlsx"))
+
+def _resolve_in_home(env_key: str, default: str) -> Path:
+    raw = os.getenv(env_key, "").strip() or default
+    p = Path(raw)
+    return p if p.is_absolute() else (_HOME / p)
+
+
+THANA_FILE = _resolve_in_home("THANA_FILE", "THANA_NO.xlsx")
 THANA_SHEET = os.getenv("THANA_SHEET", "").strip() or None
-RETURNED_DIR = Path(os.getenv("RETURNED_DIR", "returned_data"))
+RETURNED_DIR = _resolve_in_home("RETURNED_DIR", "returned_data")
 MISSING_CSV = RETURNED_DIR / "missing_thana.csv"
 COLUMNS = {"sro name": "sro", "circle name": "circle", "thana no": "thana", "village name": "village"}
 # Fuzzy village matching always chooses the closest available match; FUZZY_MIN and FUZZY_MARGIN

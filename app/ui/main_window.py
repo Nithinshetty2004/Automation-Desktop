@@ -18,12 +18,15 @@ from ..core.excel_service import ExcelService
 from ..core.log_retention import LogRetentionService
 from ..core.paths import APP_NAME, asset
 from ..core.safe_restart import RestartPhase, SafeRestartService, SafeRestartStatus
+from ..core.update_service import UpdateService, UpdateState, UpdateStatus
+from ..core.version_service import load_version_info
 from .deeds_tab import DeedsTab
 from .downloads_tab import DownloadsTab
 from .env_tab import EnvTab
 from .files_tab import FilesTab
-from .logs_view import LogViewerWidget
+from .logs_tab import LogViewerWidget
 from .theme import STATE_STYLE
+from .updates_tab import UpdatesTab
 
 SB = QMessageBox.StandardButton
 
@@ -47,13 +50,27 @@ def _fmt_mmss(seconds):
 
 
 class DashboardTab(QWidget):
-    def __init__(self, ctl, on_change, safe_restart=None):
+    def __init__(self, ctl, on_change, safe_restart=None, on_open_updates=None):
         super().__init__()
         self.ctl, self.on_change = ctl, on_change
         self.safe_restart = safe_restart
+        self.on_open_updates = on_open_updates
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(14)
+
+        self.update_banner = QFrame(objectName="banner_info")
+        ub_layout = QHBoxLayout(self.update_banner)
+        ub_layout.setContentsMargins(12, 8, 12, 8)
+        self.update_banner_lbl = QLabel("")
+        self.update_banner_lbl.setWordWrap(True)
+        self.btn_open_updates = QPushButton("Open Updates", objectName="small")
+        if on_open_updates:
+            self.btn_open_updates.clicked.connect(on_open_updates)
+        ub_layout.addWidget(self.update_banner_lbl, 1)
+        ub_layout.addWidget(self.btn_open_updates)
+        self.update_banner.hide()
+        root.addWidget(self.update_banner)
 
         card = QFrame(objectName="card")
         grid = QGridLayout(card)
@@ -62,6 +79,7 @@ class DashboardTab(QWidget):
         grid.setVerticalSpacing(8)
         self.fields = {}
         rows = [
+            ("version", "Installed version"),
             ("system", "System ID"),
             ("mode", "Processing mode"),
             ("selected_deed", "Selected deed"),
@@ -140,11 +158,13 @@ class DashboardTab(QWidget):
                 self.safe_restart.note_user_stop()
             self._guard(self.ctl.force_stop)
 
-    def refresh(self, snap, restart_status=None):
+    def refresh(self, snap, restart_status=None, update_status: UpdateStatus | None = None):
         label, color = STATE_STYLE[snap.state.value]
         status = self.fields["status"]
         status.setText(label)
         status.setStyleSheet(f"color: {color}; font-weight: 700;")
+        ver_info = load_version_info(home=self.ctl.paths.home)
+        self.fields["version"].setText(f"{ver_info.version} (build {ver_info.build_number})")
         self.fields["system"].setText(snap.system_id or "(not set in .env)")
         self.fields["mode"].setText(snap.processing_mode or "Normal Worklist")
         self.fields["selected_deed"].setText(snap.selected_deed or "-")
@@ -181,6 +201,20 @@ class DashboardTab(QWidget):
         else:
             note = ""
         self.notice.setText(note)
+
+        if update_status is not None and update_status.state in (
+            UpdateState.UPDATE_AVAILABLE,
+            UpdateState.UPDATE_REQUIRED,
+            UpdateState.READY_TO_INSTALL,
+        ):
+            prefix = "Mandatory Update" if update_status.state == UpdateState.UPDATE_REQUIRED else "Update Available"
+            self.update_banner_lbl.setText(
+                f"{prefix}: Automation {update_status.latest_version} is available "
+                f"(installed: {update_status.installed_version})."
+            )
+            self.update_banner.show()
+        else:
+            self.update_banner.hide()
 
 
 class TerminalTab(QWidget):
@@ -357,6 +391,7 @@ class MainWindow(QMainWindow):
         safe_restart=None,
         retention_service=None,
         crops_cleanup=None,
+        update_service=None,
     ):
         super().__init__()
         self.ctl = ctl or Controller()
@@ -408,6 +443,12 @@ class MainWindow(QMainWindow):
             excel_service=self.excel_service,
             logger=self.logger,
         )
+        self.update_service = update_service or UpdateService(
+            paths=self.ctl.paths,
+            controller=self.ctl,
+            logger=self.logger,
+        )
+        self._updating_restarting = False
 
         self._last_applied_count = self.safe_restart.status().applied_count
         self._last_restart_phase = RestartPhase.IDLE
@@ -431,6 +472,12 @@ class MainWindow(QMainWindow):
             logo.setPixmap(QIcon(str(icon)).pixmap(36, 36))
             head.addWidget(logo)
         head.addWidget(QLabel(APP_NAME, objectName="title"))
+        ver_info = load_version_info(home=self.ctl.paths.home)
+        ver_lbl = QLabel(f"v{ver_info.version}", objectName="muted")
+        head.addWidget(ver_lbl)
+        self.btn_about = QPushButton("About", objectName="small")
+        self.btn_about.clicked.connect(self._show_about_dialog)
+        head.addWidget(self.btn_about)
         head.addStretch(1)
         self.sys_label = QLabel("", objectName="muted")
         head.addWidget(self.sys_label)
@@ -447,7 +494,12 @@ class MainWindow(QMainWindow):
 
         self.tabs = QTabWidget()
         self.terminal = TerminalTab(self.ctl, log_service=self.log_service)
-        self.dashboard = DashboardTab(self.ctl, self.refresh, safe_restart=self.safe_restart)
+        self.dashboard = DashboardTab(
+            self.ctl,
+            self.refresh,
+            safe_restart=self.safe_restart,
+            on_open_updates=lambda: self.tabs.setCurrentWidget(self.updates_tab),
+        )
         self.deeds_tab = DeedsTab(self.deeds_service)
         self.downloads_tab = DownloadsTab(self.downloads_service, self.access_session, self.ctl)
         self.env_tab = EnvTab(
@@ -461,12 +513,18 @@ class MainWindow(QMainWindow):
             safe_restart=self.safe_restart,
             on_after_apply=self.refresh,
         )
+        self.updates_tab = UpdatesTab(
+            update_service=self.update_service,
+            on_request_app_close=self._close_for_update,
+            on_status_changed=lambda _st: self.refresh(),
+        )
         self.tabs.addTab(self.dashboard, "Dashboard")
         self.tabs.addTab(self.terminal, "Terminal")
         self.tabs.addTab(self.deeds_tab, "Deeds")
         self.tabs.addTab(self.downloads_tab, "Downloads")
         self.tabs.addTab(self.env_tab, "Env")
         self.tabs.addTab(self.files_tab, "Files")
+        self.tabs.addTab(self.updates_tab, "Updates")
         outer.addWidget(self.tabs, 1)
         self.setCentralWidget(central)
 
@@ -476,6 +534,26 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self._tick)
         self.timer.start(500)
         self.refresh()
+
+        if self.update_service.should_auto_check():
+            QTimer.singleShot(1500, lambda: self.updates_tab.check_updates_async(force=False))
+
+    def _show_about_dialog(self):
+        info = load_version_info(home=self.ctl.paths.home)
+        QMessageBox.information(
+            self,
+            f"About {APP_NAME}",
+            f"{info.app_name}\n"
+            f"Version: {info.version} (Build {info.build_number})\n"
+            f"Data Schema: v{info.data_schema_version}\n"
+            f"Install Directory: {info.install_dir}\n"
+            f"Data Directory: {info.data_dir}\n"
+            f"Updates Directory: {self.ctl.paths.updates_dir}",
+        )
+
+    def _close_for_update(self):
+        self._updating_restarting = True
+        self.close()
 
     def _on_cancel_restart(self):
         self.safe_restart.cancel_restart()
@@ -554,8 +632,9 @@ class MainWindow(QMainWindow):
     def refresh(self):
         snap = self.ctl.snapshot()
         rst = self.safe_restart.status()
+        ust = self.update_service.status()
 
-        self.dashboard.refresh(snap, restart_status=rst)
+        self.dashboard.refresh(snap, restart_status=rst, update_status=ust)
         self.restart_banner.update_status(rst)
         self.downloads_tab.sync_access_state(snap.system_id)
         self.sys_label.setText(f"System {snap.system_id}" if snap.system_id else "")
@@ -619,9 +698,11 @@ class MainWindow(QMainWindow):
         rst = self.safe_restart.status()
         if self._tick_n % 2 == 0 or text or rst.phase != RestartPhase.IDLE:
             self.refresh()
+        if self._tick_n % 120 == 0 and self.update_service.should_auto_check():
+            self.updates_tab.check_updates_async(force=False)
 
     def closeEvent(self, event):
-        if self.ctl.state != RunState.STOPPED:
+        if not self._updating_restarting and self.ctl.state != RunState.STOPPED:
             answer = QMessageBox.question(
                 self, APP_NAME,
                 "The automation is still running. Closing this window does NOT stop it; "
@@ -631,10 +712,13 @@ class MainWindow(QMainWindow):
             if answer != SB.Yes:
                 event.ignore()
                 return
+        self.access_session.lock()
+        self.env_tab.sync_access_state()
         self.retention_service.stop()
         self.crops_cleanup.shutdown()
         self.deeds_tab.shutdown()
         self.terminal.shutdown()
         self.files_tab.shutdown()
+        self.updates_tab.shutdown()
         self.safe_restart.shutdown()
         event.accept()

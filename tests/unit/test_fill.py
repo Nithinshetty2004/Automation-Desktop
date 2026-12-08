@@ -3,13 +3,13 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 # Stub playwright/browser/login/navigation/Forms dependencies only if needed
 stubs = {m: mock.MagicMock() for m in ("playwright", "playwright.sync_api")}
 with mock.patch.dict(sys.modules, stubs):
-    import fill  # noqa: E402
+    from automation_engine import fill  # noqa: E402
 
 
 class FakeLocator:

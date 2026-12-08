@@ -1,7 +1,7 @@
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QObject, QThread, QTime, QTimer, Signal
+from PySide6.QtCore import QDate, QObject, Qt, QThread, QTime, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDateEdit, QFileDialog, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
@@ -213,16 +213,19 @@ class LogViewerWidget(QWidget):
         pair = (thread, worker)
         self._threads.append(pair)
 
-        def _done(payload):
-            shown, total = payload
-            self._set_busy(False)
-            self._populate(shown, total_count=total)
-            thread.quit()
-
         thread.started.connect(worker.run)
-        worker.finished.connect(_done)
-        thread.finished.connect(lambda: self._cleanup_thread(pair))
+        worker.finished.connect(self._on_logs_queried, Qt.ConnectionType.QueuedConnection)
+        thread.finished.connect(self._cleanup_finished_threads, Qt.ConnectionType.QueuedConnection)
         thread.start()
+
+    @Slot(object)
+    def _on_logs_queried(self, payload) -> None:
+        shown, total = payload
+        self._set_busy(False)
+        self._populate(shown, total_count=total)
+        for t, w in self._threads:
+            if isinstance(w, _LogQueryWorker) and t.isRunning():
+                t.quit()
 
     def _populate(self, entries: list[LogEntry], total_count: int | None = None) -> None:
         self._entries = entries
@@ -262,6 +265,7 @@ class LogViewerWidget(QWidget):
         else:
             dest = Path(dest_override)
 
+        self._export_silent = dest_override is not None
         self._set_busy(True)
         self.lbl_count.setText(f"Exporting logs to {dest.name}...")
         thread = QThread(self)
@@ -270,33 +274,38 @@ class LogViewerWidget(QWidget):
         pair = (thread, worker)
         self._threads.append(pair)
 
-        def _done(res, err: str):
-            self._set_busy(False)
-            thread.quit()
-            if err:
-                self.lbl_count.setText(f"Export failed: {err}")
-                QMessageBox.warning(self, APP_NAME, f"Export failed: {err}")
-                return
-            self.lbl_count.setText(f"Exported {res.count} log entry(s) to {res.path.name}")
-            if dest_override is None:
-                msg = (
-                    f"Exported {res.count} log entry(s) to:\n{res.path}"
-                    if res.count > 0
-                    else f"No matching entries found; created empty {fmt.upper()} export at:\n{res.path}"
-                )
-                QMessageBox.information(self, APP_NAME, msg)
-
         thread.started.connect(worker.run)
-        worker.finished.connect(_done)
-        thread.finished.connect(lambda: self._cleanup_thread(pair))
+        worker.finished.connect(self._on_logs_exported, Qt.ConnectionType.QueuedConnection)
+        thread.finished.connect(self._cleanup_finished_threads, Qt.ConnectionType.QueuedConnection)
         thread.start()
 
-    def _cleanup_thread(self, pair):
-        if pair in self._threads:
-            self._threads.remove(pair)
-        t, w = pair
-        w.deleteLater()
-        t.deleteLater()
+    @Slot(object, str)
+    def _on_logs_exported(self, res, err: str) -> None:
+        self._set_busy(False)
+        for t, w in self._threads:
+            if isinstance(w, _LogExportWorker) and t.isRunning():
+                t.quit()
+        if err:
+            self.lbl_count.setText(f"Export failed: {err}")
+            QMessageBox.warning(self, APP_NAME, f"Export failed: {err}")
+            return
+        self.lbl_count.setText(f"Exported {res.count} log entry(s) to {res.path.name}")
+        if not getattr(self, "_export_silent", False):
+            msg = (
+                f"Exported {res.count} log entry(s) to:\n{res.path}"
+                if res.count > 0
+                else f"No matching entries found; created empty export at:\n{res.path}"
+            )
+            QMessageBox.information(self, APP_NAME, msg)
+
+    @Slot()
+    def _cleanup_finished_threads(self) -> None:
+        for pair in list(self._threads):
+            t, w = pair
+            if not t.isRunning():
+                self._threads.remove(pair)
+                w.deleteLater()
+                t.deleteLater()
 
     def shutdown(self) -> None:
         for t, _w in list(self._threads):

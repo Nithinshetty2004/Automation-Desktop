@@ -8,7 +8,7 @@ import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from app.core.applog import AppLogger, LogQuery, LogService  # noqa: E402
@@ -37,7 +37,7 @@ class CentralizedLoggingTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_write_query_filters_and_redacts_secrets(self):
-        now = datetime.now().astimezone()
+        now = datetime.now().astimezone().replace(hour=12, minute=0, second=0, microsecond=0)
         t1 = (now - timedelta(hours=2)).timestamp()
         t2 = (now - timedelta(hours=1)).timestamp()
         t3 = now.timestamp()
@@ -149,7 +149,7 @@ class CentralizedLoggingTests(unittest.TestCase):
         self.assertEqual(len(self.svc.query(LogQuery(deed="55"))), 1)
 
         # Calling util.log must write JSONL, NOT run_log.csv
-        import util
+        from automation_engine import util
         orig_env = {k: os.environ.get(k) for k in ("AUTOMATION_HOME", "AUTOMATION_LOG_DIR")}
         try:
             os.environ["AUTOMATION_HOME"] = str(self.home)

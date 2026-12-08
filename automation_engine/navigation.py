@@ -3,8 +3,8 @@ from difflib import SequenceMatcher
 
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from state import volume_signature
-from util import log
+from .state import volume_signature
+from .util import log
 
 LIST_URL_PART = "digitize/metaDataCreation"
 OFFICE_MIN_SIMILARITY = 0.70

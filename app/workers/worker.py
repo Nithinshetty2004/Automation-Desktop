@@ -1,21 +1,24 @@
 import os
-import sys
 import traceback
 
+from dotenv import load_dotenv
 
-def run_worker():
-    from .core.paths import home_dir
+from ..core.paths import Paths
 
-    home = home_dir()
+
+def run_worker() -> int:
+    paths = Paths()
+    paths.ensure_runtime_dirs()
+    paths.seed_env_if_missing()
+    home = paths.home
     os.chdir(home)
-    from dotenv import load_dotenv
+    load_dotenv(paths.env_file, override=True)
 
-    load_dotenv(home / ".env", override=True)
-    import control
-    from session import StopRun
+    from automation_engine import control
+    from automation_engine.session import StopRun
 
     try:
-        import runner
+        from automation_engine import runner
 
         control.set_phase("running")
         runner.run()

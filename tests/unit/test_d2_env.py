@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from app.core import access  # noqa: E402
@@ -42,7 +42,7 @@ class EnvServiceTests(unittest.TestCase):
         self.home = Path(self._tmp.name)
         self.env_path = self.home / ".env"
         self.env_path.write_text(SAMPLE_ENV, encoding="utf-8")
-        self.example_path = ROOT / ".env.example"
+        self.example_path = ROOT / "config" / ".env.example"
         self.backups_dir = self.home / "backups"
         self.logger = AppLogger(self.home / "logs" / "app.log")
         self.access_data = {

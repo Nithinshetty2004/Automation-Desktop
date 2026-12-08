@@ -8,13 +8,14 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
+from automation_engine.excel import thana, worklist
+
 from .applog import AppLogger
 from .files import (
     DEFAULT_BACKUP_LIMIT,
     atomic_replace_from_file,
     create_verified_backup,
 )
-from .paths import app_root
 
 _VALIDATOR_LOCK = threading.Lock()
 
@@ -122,13 +123,11 @@ class ExcelService:
                 error=f"Unsupported file type '{source.suffix or '(none)'}'. Only .xlsx files are supported.",
             )
 
-        _ensure_project_on_path()
         if kind == ExcelKind.WORKLIST:
             return self._validate_worklist(source, target_name)
         return self._validate_thana(source, target_name)
 
     def _validate_worklist(self, source: Path, target_name: str) -> ExcelValidationResult:
-        import worklist
 
         logs: list[str] = []
         with _VALIDATOR_LOCK:
@@ -161,7 +160,6 @@ class ExcelService:
         )
 
     def _validate_thana(self, source: Path, target_name: str) -> ExcelValidationResult:
-        import thana
 
         logs: list[str] = []
         with _VALIDATOR_LOCK:

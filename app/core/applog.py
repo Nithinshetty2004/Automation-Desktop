@@ -22,6 +22,7 @@ _SECRET_KV_RE = re.compile(
     r"(['\"]?[^\s,;'\"]+['\"]?)"
 )
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)([A-Za-z0-9._\-+/=]+)")
+_GOOGLE_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z\-_]{16,}\b")
 _SECRET_KEY_NAME_RE = re.compile(r"(PASSWORD|API_KEY|SECRET|TOKEN|PRIVATE_KEY|ACCESS_KEY|COOKIE)", re.I)
 
 
@@ -69,6 +70,7 @@ def redact_secrets(text: str, extra_secrets: Iterable[str] = ()) -> str:
             out = out.replace(secret, "[REDACTED]")
     out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
     out = _BEARER_RE.sub(r"\1[REDACTED]", out)
+    out = _GOOGLE_KEY_RE.sub("[REDACTED]", out)
     return out
 
 

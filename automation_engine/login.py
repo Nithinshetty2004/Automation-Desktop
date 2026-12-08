@@ -6,17 +6,18 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from config import (
+from app.core.paths import home_dir
+from .config import (
     LOGIN_ATTEMPTS,
     LOGIN_URL,
     LOGIN_WAIT_SECONDS,
     PASSWORD,
     USERNAME,
 )
-from util import log
+from .util import log
 
 
-CAPTCHA_DIR = Path(__file__).resolve().parent / "captcha"
+CAPTCHA_DIR = home_dir() / "captcha"
 
 AUTO_CAPTCHA = os.getenv("AUTO_CAPTCHA", "false").strip().lower() in ("1", "true", "yes")
 

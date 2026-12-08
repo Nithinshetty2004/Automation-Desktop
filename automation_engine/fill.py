@@ -1,10 +1,10 @@
 import difflib
 import re
 
-import Forms
+from . import forms as Forms
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from Forms import (
+from .forms import (
     Activity,
     choose_option,
     click_save,
@@ -15,8 +15,8 @@ from Forms import (
     pick_village_progressive_backspace,
     wait_row,
 )
-from session import StopRun
-from util import log
+from .session import StopRun
+from .util import log
 
 # Every deed is a sale. These are the portal's exact option texts, not extracted data.
 INSTRUMENT_TYPE = "Sale / Conveyance"

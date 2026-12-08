@@ -7,7 +7,7 @@ from pathlib import Path
 
 from openpyxl import Workbook
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from app.core import access  # noqa: E402
@@ -118,7 +118,7 @@ class SafeRestartRealWorkerTests(unittest.TestCase):
         self.logger = AppLogger(self.paths.app_log_file)
         self.chrome = SpyChromeManager()
         self.ctl = Controller(self.paths, command=FAKE)
-        self.env_svc = EnvService(self.paths.env_file, ROOT / ".env.example", self.paths.backups_dir, logger=self.logger)
+        self.env_svc = EnvService(self.paths.env_file, ROOT / "config" / ".env.example", self.paths.backups_dir, logger=self.logger)
         self.excel_svc = ExcelService(self.home, self.paths.backups_dir, logger=self.logger)
         self.svc = SafeRestartService(
             self.ctl, self.env_svc, self.excel_svc,
@@ -201,7 +201,7 @@ class SafeRestartStateMachineTests(unittest.TestCase):
         self.now = [0.0]
         self.chrome = SpyChromeManager()
         self.ctl = FakeController(self.paths)
-        self.env_svc = EnvService(self.paths.env_file, ROOT / ".env.example", self.paths.backups_dir, logger=self.logger)
+        self.env_svc = EnvService(self.paths.env_file, ROOT / "config" / ".env.example", self.paths.backups_dir, logger=self.logger)
         self.excel_svc = ExcelService(self.home, self.paths.backups_dir, logger=self.logger)
         self.svc = SafeRestartService(
             self.ctl, self.env_svc, self.excel_svc,

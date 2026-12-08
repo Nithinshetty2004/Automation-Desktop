@@ -1,16 +1,18 @@
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLineEdit, QMessageBox  # noqa: E402
+from PySide6.QtCore import QTimer  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLineEdit, QMessageBox, QPushButton  # noqa: E402
 
 from app.core import access  # noqa: E402
 from app.core.controller import Controller, RunState  # noqa: E402
@@ -18,8 +20,8 @@ from app.core.excel_service import ExcelKind  # noqa: E402
 from app.core.paths import Paths  # noqa: E402
 from app.core.safe_restart import RestartPhase  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
-from tests.test_d2_excel import make_thana_xlsx, make_worklist_xlsx  # noqa: E402
-from tests.test_d2_safe_restart import FakeController, SpyChromeManager, wait_for  # noqa: E402
+from tests.unit.test_d2_excel import make_thana_xlsx, make_worklist_xlsx  # noqa: E402
+from tests.integration.test_d2_safe_restart import FakeController, SpyChromeManager, wait_for  # noqa: E402
 
 
 def _app():
@@ -72,7 +74,7 @@ class D2UiTests(unittest.TestCase):
 
     def test_tabs_and_typed_controls(self):
         tab_names = [self.win.tabs.tabText(i) for i in range(self.win.tabs.count())]
-        self.assertEqual(tab_names, ["Dashboard", "Terminal", "Deeds", "Downloads", "Env", "Files"])
+        self.assertEqual(tab_names, ["Dashboard", "Terminal", "Deeds", "Downloads", "Env", "Files", "Updates"])
 
         rows = self.win.env_tab._rows
         self.assertIsInstance(rows["AUTO_SUBMIT"].widget, QCheckBox)
@@ -244,6 +246,45 @@ class D2UiTests(unittest.TestCase):
             sr.shutdown()
             win2.close()
             self.app.processEvents()
+
+    def test_files_upload_runs_confirmation_on_gui_thread_without_mock(self):
+        new_thana = make_thana_xlsx(
+            self.home / "new_thana_real_dialog.xlsx",
+            [["Purnea", "Kasba", "24", "Kasba"], ["Purnea", "Dhamdaha", "31", "Dhamdaha"]],
+        )
+        observed = {"threads": [], "modal_seen": False}
+        orig_handler = self.win.files_tab._handle_validation_result
+
+        def _spy_handler(res):
+            observed["threads"].append(threading.current_thread() is threading.main_thread())
+            return orig_handler(res)
+
+        def _click_yes():
+            modal = self.app.activeModalWidget()
+            if isinstance(modal, QMessageBox):
+                for btn in modal.findChildren(QPushButton):
+                    if "Yes" in btn.text():
+                        observed["modal_seen"] = True
+                        btn.click()
+                        return
+            QTimer.singleShot(25, _click_yes)
+
+        self.win.tabs.setCurrentWidget(self.win.files_tab)
+        self.win.show()
+        with mock.patch.object(self.win.files_tab, "_handle_validation_result", side_effect=_spy_handler):
+            QTimer.singleShot(25, _click_yes)
+            self.win.files_tab.upload_file(ExcelKind.THANA, new_thana)
+            self.assertTrue(
+                wait_for(
+                    lambda: (self.app.processEvents(), not self.win.files_tab._op_busy and observed["modal_seen"])[1],
+                    timeout=5.0,
+                ),
+                "Real confirmation dialog did not appear on main thread",
+            )
+            self.app.processEvents()
+
+        self.assertEqual(observed["threads"], [True])
+        self.assertIn("Replaced THANA_NO.xlsx", self.win.files_tab.cards[ExcelKind.THANA].error_lbl.text())
 
 
 if __name__ == "__main__":

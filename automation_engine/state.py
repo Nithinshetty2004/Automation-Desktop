@@ -6,7 +6,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from util import log
+from app.core.paths import home_dir
+from .util import log
 
 MAX_DEED_ATTEMPTS = int(os.getenv("MAX_DEED_ATTEMPTS", "3"))
 RETRY_NEEDS_REVIEW = os.getenv("RETRY_NEEDS_REVIEW", "false").strip().lower() == "true"
@@ -32,7 +33,11 @@ class State:
 
     def __init__(self, path, report_path=None):
         self.path = Path(path)
-        self.report_path = Path(report_path) if report_path else Path("returned_data") / "processing_report.csv"
+        self.report_path = (
+            Path(report_path)
+            if report_path
+            else (home_dir() / "returned_data" / "processing_report.csv")
+        )
         self.data = {"deeds": {}, "volumes": {}, "volumes_done": []}
         self.data.update(self._load())
         for key in ("deeds", "volumes", "pages"):

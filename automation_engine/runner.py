@@ -1,30 +1,33 @@
 import os
 import time
-import control
-import thana
 from pathlib import Path
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
-from browser import launch_or_attach
-from config import OUT_DIR
-from deed import STATUS_NAME, download_next, process_volume, reload_list
-from extract import ExtractionError, ensure_extracted
-from fill import SubmitUnconfirmed, fill_all, submit_deed
-from login import login
-from navigation import LIST_URL_PART, NavigationError, find_worklist_row, return_to_list
-from Returned import load_extracted, save_page_range
-from session import SessionLost, StopRun, session_lost
-from state import State, volume_signature
-from util import log, on_dialog, set_context
-from worklist import prepare_worklist
+
 from app.core.deed_lookup import DeedLookupError, find_deed_hint, parse_deed_no
+from app.core.paths import home_dir
+from . import control
+from .excel import thana
+from .excel.worklist import prepare_worklist
+from .browser import launch_or_attach
+from .config import OUT_DIR
+from .deed import STATUS_NAME, download_next, process_volume, reload_list
+from .extract import ExtractionError, ensure_extracted
+from .fill import SubmitUnconfirmed, fill_all, submit_deed
+from .login import login
+from .navigation import LIST_URL_PART, NavigationError, find_worklist_row, return_to_list
+from .returned import load_extracted, save_page_range
+from .session import SessionLost, StopRun, session_lost
+from .state import State, volume_signature
+from .util import log, on_dialog, set_context
 
 
 def _flag(name, default):
     return os.getenv(name, default).strip().lower() in ("1", "true", "yes")
 
 
-RETURNED_DIR = Path(os.getenv("RETURNED_DIR", "returned_data"))
+_RAW_RET = os.getenv("RETURNED_DIR", "returned_data").strip() or "returned_data"
+RETURNED_DIR = Path(_RAW_RET) if Path(_RAW_RET).is_absolute() else (home_dir() / _RAW_RET)
 AUTO_SUBMIT = _flag("AUTO_SUBMIT", "false")
 ALLOW_REVIEW_SUBMIT = _flag("ALLOW_REVIEW_SUBMIT", "false")  # submit even when fields were matched loosely
 MAX_DEEDS = int(os.getenv("MAX_DEEDS", "1"))  # 0 means no limit
@@ -363,7 +366,7 @@ def _give_up(page, state, sig, exc):
 def _clear_deed_no_from_env():
     """Remove DEED_NO from .env using EnvService once the specific deed is submitted."""
     os.environ.pop("DEED_NO", None)
-    home = Path(os.getenv("AUTOMATION_HOME") or Path.cwd()).resolve()
+    home = home_dir()
     env_file = home / ".env"
     if not env_file.is_file():
         return
@@ -491,7 +494,7 @@ def _run_specific_deed(page, state, records, deed_no, counters):
 
 
 def run():
-    OUT_DIR.mkdir(exist_ok=True)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     raw_deed_no = os.getenv("DEED_NO", "")
     try:
         target_deed_no = parse_deed_no(raw_deed_no)

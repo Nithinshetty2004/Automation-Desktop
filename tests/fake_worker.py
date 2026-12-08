@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import control  # noqa: E402
+from automation_engine import control  # noqa: E402
 
 print("fake worker up", flush=True)
 control.set_phase("running")

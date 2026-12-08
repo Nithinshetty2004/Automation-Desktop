@@ -3,7 +3,7 @@ import re
 
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from util import log
+from .util import log
 
 BAD_ALERT = re.compile(
     r"\b(please|invalid|required|mandatory|must|error|fail(ed|ure)?|already|unable|cannot|can't|wrong)\b",

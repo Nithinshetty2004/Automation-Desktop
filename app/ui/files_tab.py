@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QThread, Signal
+from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
     QPushButton, QVBoxLayout, QWidget,
@@ -24,7 +24,16 @@ class _ValidateWorker(QObject):
         self.path = path
 
     def run(self) -> None:
-        result = self.service.validate_file(self.kind, self.path)
+        try:
+            result = self.service.validate_file(self.kind, self.path)
+        except Exception as exc:
+            result = ExcelValidationResult(
+                kind=self.kind,
+                source_path=self.path,
+                target_filename="",
+                valid=False,
+                error=str(exc),
+            )
         self.finished.emit(result)
 
 
@@ -197,25 +206,30 @@ class FilesTab(QWidget):
         pair = (thread, worker)
         self._active_threads.append(pair)
 
-        def _done(infos: dict):
-            for kind, info in infos.items():
-                self.cards[kind].set_info(info)
-            self.progress_lbl.setText("")
-            self._op_busy = False
-            self._update_controls()
-            thread.quit()
-
         thread.started.connect(worker.run)
-        worker.finished.connect(_done)
-        thread.finished.connect(lambda: self._cleanup_thread(pair))
+        worker.finished.connect(self._on_inspected, Qt.ConnectionType.QueuedConnection)
+        thread.finished.connect(self._cleanup_finished_threads, Qt.ConnectionType.QueuedConnection)
         thread.start()
 
-    def _cleanup_thread(self, pair: tuple[QThread, QObject]) -> None:
-        if pair in self._active_threads:
-            self._active_threads.remove(pair)
-        thread, worker = pair
-        worker.deleteLater()
-        thread.deleteLater()
+    @Slot(object)
+    def _on_inspected(self, infos: dict) -> None:
+        for kind, info in infos.items():
+            self.cards[kind].set_info(info)
+        self.progress_lbl.setText("")
+        self._op_busy = False
+        self._update_controls()
+        for t, _w in self._active_threads:
+            if isinstance(_w, _InspectWorker) and t.isRunning():
+                t.quit()
+
+    @Slot()
+    def _cleanup_finished_threads(self) -> None:
+        for pair in list(self._active_threads):
+            t, w = pair
+            if not t.isRunning():
+                self._active_threads.remove(pair)
+                w.deleteLater()
+                t.deleteLater()
 
     def shutdown(self) -> None:
         for thread, _worker in list(self._active_threads):
@@ -261,17 +275,20 @@ class FilesTab(QWidget):
         pair = (thread, worker)
         self._active_threads.append(pair)
 
-        def _on_validated(result: ExcelValidationResult):
-            self.progress_lbl.setText("")
-            self._op_busy = False
-            self._update_controls()
-            thread.quit()
-            self._handle_validation_result(result)
-
         thread.started.connect(worker.run)
-        worker.finished.connect(_on_validated)
-        thread.finished.connect(lambda: self._cleanup_thread(pair))
+        worker.finished.connect(self._on_validated, Qt.ConnectionType.QueuedConnection)
+        thread.finished.connect(self._cleanup_finished_threads, Qt.ConnectionType.QueuedConnection)
         thread.start()
+
+    @Slot(object)
+    def _on_validated(self, result: ExcelValidationResult) -> None:
+        self.progress_lbl.setText("")
+        self._op_busy = False
+        self._update_controls()
+        for t, w in self._active_threads:
+            if isinstance(w, _ValidateWorker) and t.isRunning():
+                t.quit()
+        self._handle_validation_result(result)
 
     def _handle_validation_result(self, result: ExcelValidationResult) -> None:
         card = self.cards[result.kind]

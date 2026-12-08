@@ -8,15 +8,17 @@ from pathlib import Path
 from playwright.sync_api import TimeoutError as PWTimeout
 from playwright.sync_api import sync_playwright
 
-from browser import launch_or_attach
-from deed import STATUS_NAME, download_next, process_volume
-from login import login
-from navigation import NavigationError, find_worklist_row, return_to_list
-from session import SessionLost, StopRun, session_lost
-from state import volume_signature
-from util import log, on_dialog, set_context
+from app.core.paths import home_dir
+from .browser import launch_or_attach
+from .deed import STATUS_NAME, download_next, process_volume
+from .login import login
+from .navigation import NavigationError, find_worklist_row, return_to_list
+from .session import SessionLost, StopRun, session_lost
+from .state import volume_signature
+from .util import log, on_dialog, set_context
 
-RETURNED_DIR = Path(os.getenv("RETURNED_DIR", "returned_data"))
+_RAW_RET = os.getenv("RETURNED_DIR", "returned_data").strip() or "returned_data"
+RETURNED_DIR = Path(_RAW_RET) if Path(_RAW_RET).is_absolute() else (home_dir() / _RAW_RET)
 DONE_FILE = RETURNED_DIR / "download_only_done.json"
 REPORT_FILE = RETURNED_DIR / "download_only_report.csv"
 MAX_RELOGINS = int(os.getenv("MAX_RELOGINS", "5"))

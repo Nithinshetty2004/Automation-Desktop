@@ -6,21 +6,27 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 
 from ..core.controller import Controller
 from ..core.paths import APP_NAME, Paths, asset
+from ..core.version import ensure_data_schema_compatible, load_version_info
 from .main_window import MainWindow
 from .theme import STYLESHEET
 
 
 def run_app():
+    paths = Paths()
+    paths.ensure_runtime_dirs()
+    paths.seed_env_if_missing()
+    ver_info = load_version_info(home=paths.home)
+    ensure_data_schema_compatible(paths.home, paths.backups_dir)
+
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setApplicationVersion(ver_info.version)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLESHEET)
     icon = asset("icon.png")
     if icon.exists():
         app.setWindowIcon(QIcon(str(icon)))
 
-    paths = Paths()
-    paths.control_dir.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(paths.control_dir / "app.lock"))
     lock.setStaleLockTime(0)  # only a dead owner process makes the lock stale
     if not lock.tryLock(200):

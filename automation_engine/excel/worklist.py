@@ -6,11 +6,18 @@ from pathlib import Path
 
 from openpyxl import load_workbook
 
-from util import log
+from app.core.paths import home_dir
+from ..util import log
 
 
-WORKLIST_FILE = Path(os.getenv("WORKLIST_FILE", "worklist.xlsx"))
-RETURNED_DIR = Path(os.getenv("RETURNED_DIR", "returned_data"))
+def _resolve_in_home(env_key: str, default: str) -> Path:
+    raw = os.getenv(env_key, "").strip() or default
+    p = Path(raw)
+    return p if p.is_absolute() else (home_dir() / p)
+
+
+WORKLIST_FILE = _resolve_in_home("WORKLIST_FILE", "worklist.xlsx")
+RETURNED_DIR = _resolve_in_home("RETURNED_DIR", "returned_data")
 WORKLIST_JSON = RETURNED_DIR / "worklist.json"
 
 HEADER_SCAN_ROWS = 3

@@ -5,7 +5,10 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()
+from app.core.paths import home_dir
+
+_HOME = home_dir()
+load_dotenv(_HOME / ".env")
 
 CHROME_CANDIDATES = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
@@ -39,10 +42,16 @@ LOGIN_URL = f"{BASE_URL}/users/login"
 USERNAME = _required("PORTAL_USERNAME")
 PASSWORD = _required("PORTAL_PASSWORD")
 
+def _resolve_data_dir(env_key: str, default: str) -> Path:
+    raw = os.getenv(env_key, "").strip() or default
+    p = Path(raw)
+    return p.resolve() if p.is_absolute() else (_HOME / p).resolve()
+
+
 CHROME_PATH = _find_chrome()
 DEBUG_PORT = int(os.getenv("DEBUG_PORT", "9222"))
-PROFILE_DIR = Path(os.getenv("CHROME_PROFILE_DIR", "chrome_profile")).resolve()
-OUT_DIR = Path(os.getenv("OUT_DIR", "downloads"))
+PROFILE_DIR = _resolve_data_dir("CHROME_PROFILE_DIR", "chrome_profile")
+OUT_DIR = _resolve_data_dir("OUT_DIR", "downloads")
 
 TIMEOUT_MS = int(os.getenv("TIMEOUT_MS", "30000"))
 LOGIN_WAIT_SECONDS = int(os.getenv("LOGIN_WAIT_SECONDS", "300"))

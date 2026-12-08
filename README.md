@@ -7,8 +7,10 @@ Windows desktop application controlling the Bihar e-Nibandhan deed-processing au
 - `app/` — Desktop GUI (`app/ui/`), core services (`app/core/`), and worker entry points (`app/workers/`, `app/main.py`).
 - `automation_engine/` — Playwright browser automation, login/CAPTCHA OCR, form filling, Excel helpers (`automation_engine/excel/`), and PDF cropping/Gemini extraction (`automation_engine/pdf/`).
 - `resources/` — Bundled static resources (`prompt.txt`, `icons/`).
-- `config/` — Default non-secret configuration template (`.env.example`).
+- `config/` — Default non-secret configuration template (`.env.example`) and update source metadata (`update_config.json`).
+- `docs/` — Release & update workflow documentation (`RELEASE_PROCESS.md`).
 - `installer/` — Inno Setup script (`Automation.iss`).
+- `.github/workflows/` — Automated Windows Nuitka + Inno Setup release workflow (`build-release.yml`).
 - `scripts/` — Nuitka & installer build scripts and import checks.
 - `tools/` — Developer utilities (`keygen.py`) and notes.
 - `tests/` — Organized into `unit/`, `integration/`, and `regression/` suites.

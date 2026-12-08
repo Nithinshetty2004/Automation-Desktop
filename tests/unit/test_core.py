@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 os.environ.setdefault("RETURNED_DIR", tempfile.mkdtemp())  # util.log writes its csv here, not into the project
 sys.path.insert(0, str(ROOT))
 
@@ -90,7 +90,7 @@ class StatusTests(unittest.TestCase):
 
 class StateFileTests(unittest.TestCase):
     def _state(self, d, content):
-        from state import State
+        from automation_engine.state import State
         (d / "state.json").write_text(content, encoding="utf-8")
         return State(d / "state.json", d / "report.csv")
 
@@ -118,9 +118,19 @@ class StateFileTests(unittest.TestCase):
 class DownloadTrackerTests(unittest.TestCase):
     def test_tracker_load(self):
         from unittest import mock
-        stubs = {m: mock.MagicMock() for m in ("playwright", "playwright.sync_api", "browser", "deed", "login", "navigation")}
+        stubs = {
+            m: mock.MagicMock()
+            for m in (
+                "playwright",
+                "playwright.sync_api",
+                "automation_engine.browser",
+                "automation_engine.deed",
+                "automation_engine.login",
+                "automation_engine.navigation",
+            )
+        }
         with mock.patch.dict(sys.modules, stubs):
-            import download_only
+            from automation_engine import download_only
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / "done.json"
             self.assertEqual(download_only.Tracker(f).done, set())

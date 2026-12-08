@@ -7,9 +7,9 @@ from pathlib import Path
 
 from playwright.sync_api import TimeoutError as PWTimeout
 
-from config import OUT_DIR
-from session import SessionLost, session_lost
-from util import log
+from .config import OUT_DIR
+from .session import SessionLost, session_lost
+from .util import log
 
 
 def _extract_pdf(resp):

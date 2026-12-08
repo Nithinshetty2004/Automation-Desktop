@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 from app.core.applog import LogService, infer_severity, normalize_severity, redact_secrets
+from app.core.paths import home_dir
 
 RUN_ID = os.getenv("AUTOMATION_RUN_ID") or time.strftime("%Y%m%d_%H%M%S")
 
@@ -27,16 +28,11 @@ def _resolve_logs_dir() -> Path:
     returned = os.getenv("RETURNED_DIR")
     if returned and Path(returned).is_absolute():
         return Path(returned).resolve().parent / "logs"
-    if getattr(sys, "frozen", False) or "__compiled__" in globals():
-        return Path(sys.argv[0]).resolve().parent / "data" / "logs"
-    return Path.cwd() / "logs"
+    return home_dir() / "logs"
 
 
 def _resolve_env_path() -> Path:
-    home = os.getenv("AUTOMATION_HOME")
-    if home:
-        return Path(home).resolve() / ".env"
-    return Path.cwd() / ".env"
+    return home_dir() / ".env"
 
 
 def _get_service() -> LogService:

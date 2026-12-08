@@ -7,7 +7,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox  # noqa: E402
@@ -17,8 +17,8 @@ from app.core.controller import Controller  # noqa: E402
 from app.core.paths import Paths  # noqa: E402
 from app.ui.deeds_tab import DeedLogsDialog  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
-from tests.test_d2_excel import make_thana_xlsx, make_worklist_xlsx  # noqa: E402
-from tests.test_d2_safe_restart import wait_for  # noqa: E402
+from tests.unit.test_d2_excel import make_thana_xlsx, make_worklist_xlsx  # noqa: E402
+from tests.integration.test_d2_safe_restart import wait_for  # noqa: E402
 
 
 def _app():

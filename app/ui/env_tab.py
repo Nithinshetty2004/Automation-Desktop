@@ -2,9 +2,9 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QGridLayout,
-    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
-    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame,
+    QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
+    QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from ..core.access import AccessSession, Level
@@ -48,7 +48,10 @@ class FieldRow:
     initial_value: str
     is_secret: bool = False
     is_system_id: bool = False
+    is_gemini_key: bool = False
     toggle_btn: QPushButton | None = None
+    copy_btn: QPushButton | None = None
+    clear_btn: QPushButton | None = None
     default_btn: QPushButton | None = None
     lock_badge: QLabel | None = None
     lock_btn: QPushButton | None = None
@@ -342,10 +345,18 @@ class EnvTab(QWidget):
 
             secret = is_secret_key(key, spec)
             is_sys = (key == "SYSTEM_ID")
+            is_gemini = (key == "GEMINI_API_KEY")
 
-            widget, toggle_btn, lock_badge, lock_btn = self._build_control(key, spec, initial, secret, is_sys)
+            widget, toggle_btn, copy_btn, clear_btn, lock_badge, lock_btn = self._build_control(
+                key, spec, initial, secret, is_sys, is_gemini
+            )
             default_btn = None
-            if not is_sys and spec is not None and (spec.default != "" or spec.field_type == FieldType.ENUM):
+            if (
+                not is_sys
+                and not is_gemini
+                and spec is not None
+                and (spec.default != "" or spec.field_type == FieldType.ENUM)
+            ):
                 default_val_label = spec.default if spec.default != "" else "(empty)"
                 default_btn = QPushButton("Default", objectName="small")
                 default_btn.setToolTip(f"Reset to code default: {default_val_label}")
@@ -363,6 +374,10 @@ class EnvTab(QWidget):
             ctrl_box.addWidget(widget, 1)
             if toggle_btn is not None:
                 ctrl_box.addWidget(toggle_btn)
+            if copy_btn is not None:
+                ctrl_box.addWidget(copy_btn)
+            if clear_btn is not None:
+                ctrl_box.addWidget(clear_btn)
             if default_btn is not None:
                 ctrl_box.addWidget(default_btn)
             if lock_badge is not None:
@@ -382,7 +397,10 @@ class EnvTab(QWidget):
                 initial_value=initial,
                 is_secret=secret,
                 is_system_id=is_sys,
+                is_gemini_key=is_gemini,
                 toggle_btn=toggle_btn,
+                copy_btn=copy_btn,
+                clear_btn=clear_btn,
                 default_btn=default_btn,
                 lock_badge=lock_badge,
                 lock_btn=lock_btn,
@@ -404,8 +422,11 @@ class EnvTab(QWidget):
         initial: str,
         secret: bool,
         is_sys: bool,
+        is_gemini: bool = False,
     ):
         toggle_btn = None
+        copy_btn = None
+        clear_btn = None
         lock_badge = None
         lock_btn = None
         ft = spec.field_type if spec else FieldType.STR
@@ -415,7 +436,7 @@ class EnvTab(QWidget):
             if key == "CONTINUE_AFTER_DEED":
                 cb.setText("Continue normal worklist after specific deed is submitted")
             cb.setChecked(initial.strip().lower() in ("1", "true", "yes"))
-            return cb, None, None, None
+            return cb, None, None, None, None, None
 
         if ft == FieldType.ENUM and spec is not None:
             combo = QComboBox()
@@ -430,7 +451,7 @@ class EnvTab(QWidget):
                 idx = combo.findText(initial)
             if idx >= 0:
                 combo.setCurrentIndex(idx)
-            return combo, None, None, None
+            return combo, None, None, None, None, None
 
         edit = QLineEdit()
         edit.setText(initial)
@@ -441,9 +462,25 @@ class EnvTab(QWidget):
             edit.setEchoMode(QLineEdit.EchoMode.Password)
             toggle_btn = QPushButton("Show", objectName="small")
             toggle_btn.setCheckable(True)
-            toggle_btn.toggled.connect(
-                lambda checked, e=edit, b=toggle_btn: self._toggle_secret(e, b, checked)
-            )
+            if is_gemini:
+                toggle_btn.toggled.connect(
+                    lambda checked, e=edit, b=toggle_btn: self._on_gemini_show_toggled(e, b, checked)
+                )
+            else:
+                toggle_btn.toggled.connect(
+                    lambda checked, e=edit, b=toggle_btn: self._toggle_secret(e, b, checked)
+                )
+
+        if is_gemini:
+            has_existing = bool(initial.strip())
+            edit.setReadOnly(has_existing)
+            copy_btn = QPushButton("Copy", objectName="small")
+            copy_btn.clicked.connect(self._on_gemini_copy_clicked)
+            clear_btn = QPushButton("Clear", objectName="small")
+            clear_btn.clicked.connect(self._on_gemini_clear_clicked)
+            lock_badge = QLabel("Locked", objectName="badge_locked")
+            lock_btn = QPushButton("Unlock...", objectName="small")
+            lock_btn.clicked.connect(self._on_gemini_lock_clicked)
 
         if is_sys:
             edit.setReadOnly(True)
@@ -451,17 +488,110 @@ class EnvTab(QWidget):
             lock_btn = QPushButton("Unlock...", objectName="small")
             lock_btn.clicked.connect(self._on_system_lock_clicked)
 
-        return edit, toggle_btn, lock_badge, lock_btn
+        return edit, toggle_btn, copy_btn, clear_btn, lock_badge, lock_btn
 
     @staticmethod
     def _toggle_secret(edit: QLineEdit, btn: QPushButton, checked: bool) -> None:
         edit.setEchoMode(QLineEdit.EchoMode.Normal if checked else QLineEdit.EchoMode.Password)
         btn.setText("Hide" if checked else "Show")
 
+    def _current_system_id(self) -> str:
+        if self._doc is not None and self._doc.values.get("SYSTEM_ID", "").strip():
+            return self._doc.values["SYSTEM_ID"].strip()
+        row = self._rows.get("SYSTEM_ID")
+        if row is not None and row.initial_value.strip():
+            return row.initial_value.strip()
+        return ""
+
+    def _ensure_gemini_access(self, action_label: str = "access GEMINI_API_KEY") -> bool:
+        if self.access_session.has(Level.SYSTEM):
+            self.access_session.touch()
+            return True
+        sid = self._current_system_id()
+        hint = (
+            f"Enter System Access Key ({sid}) or Master Access Key to {action_label}:"
+            if sid
+            else f"Enter Master Access Key to {action_label}:"
+        )
+        code, ok = QInputDialog.getText(
+            self,
+            f"{APP_NAME} - GEMINI_API_KEY Access",
+            hint,
+            QLineEdit.EchoMode.Password,
+        )
+        if not ok:
+            return False
+        if not self.access_session.unlock(Level.SYSTEM, code, system_id=sid or None):
+            QMessageBox.warning(self, APP_NAME, "Invalid System Access Key or Master Access Key.")
+            self.sync_access_state()
+            return False
+        self.sync_access_state()
+        return True
+
+    def _on_gemini_show_toggled(self, edit: QLineEdit, btn: QPushButton, checked: bool) -> None:
+        row = self._rows.get("GEMINI_API_KEY")
+        has_existing = bool(row and row.initial_value.strip())
+        if checked and has_existing and not self.access_session.has(Level.SYSTEM):
+            if not self._ensure_gemini_access("reveal the Gemini API key"):
+                btn.blockSignals(True)
+                btn.setChecked(False)
+                btn.setText("Show")
+                btn.blockSignals(False)
+                edit.setEchoMode(QLineEdit.EchoMode.Password)
+                return
+        if checked and self.access_session.has(Level.SYSTEM):
+            self.access_session.touch()
+        self._toggle_secret(edit, btn, checked)
+
+    def _on_gemini_copy_clicked(self) -> None:
+        row = self._rows.get("GEMINI_API_KEY")
+        if row is None or not isinstance(row.widget, QLineEdit):
+            return
+        if not self._ensure_gemini_access("copy the Gemini API key"):
+            return
+        value = row.widget.text()
+        if not value:
+            QMessageBox.information(self, APP_NAME, "GEMINI_API_KEY is currently empty.")
+            return
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(value)
+        self.status_banner.setText("Copied GEMINI_API_KEY to clipboard.")
+        self.status_banner.setObjectName("ok")
+        self.status_banner.style().unpolish(self.status_banner)
+        self.status_banner.style().polish(self.status_banner)
+
+    def _on_gemini_clear_clicked(self) -> None:
+        row = self._rows.get("GEMINI_API_KEY")
+        if row is None or not isinstance(row.widget, QLineEdit):
+            return
+        has_existing = bool(row.initial_value.strip())
+        if has_existing and not self._ensure_gemini_access("clear the Gemini API key"):
+            return
+        if self.access_session.has(Level.SYSTEM):
+            self.access_session.touch()
+        row.widget.setText("")
+        row.touched_by_user = True
+        self._validate_row(row)
+        self._update_buttons()
+
+    def _on_gemini_lock_clicked(self) -> None:
+        if self.access_session.has(Level.SYSTEM):
+            self.access_session.lock()
+            self.sync_access_state()
+            self._update_buttons()
+            return
+        if self._ensure_gemini_access("unlock GEMINI_API_KEY"):
+            row = self._rows.get("GEMINI_API_KEY")
+            if row and isinstance(row.widget, QLineEdit):
+                row.widget.setFocus()
+
     def _wire_change_signals(self, row: FieldRow) -> None:
         def _on_edited(*_):
             row.touched_by_user = True
             if row.is_system_id and self.access_session.has(Level.ADMIN):
+                self.access_session.touch()
+            if row.is_gemini_key and self.access_session.has(Level.SYSTEM):
                 self.access_session.touch()
             self._validate_row(row)
             self._update_buttons()
@@ -545,29 +675,72 @@ class EnvTab(QWidget):
 
     def sync_access_state(self) -> None:
         row = self._rows.get("SYSTEM_ID")
-        if row is None or not isinstance(row.widget, QLineEdit):
-            return
-        unlocked = self.access_session.has(Level.ADMIN) and not self._tx_busy
-        was_unlocked = not row.widget.isReadOnly()
+        if row is not None and isinstance(row.widget, QLineEdit):
+            unlocked = self.access_session.has(Level.ADMIN) and not self._tx_busy
+            was_unlocked = not row.widget.isReadOnly()
 
-        row.widget.setReadOnly(not unlocked)
-        if row.lock_badge is not None:
-            row.lock_badge.setText("Unlocked" if unlocked else "Locked")
-            new_name = "badge_unlocked" if unlocked else "badge_locked"
-            if row.lock_badge.objectName() != new_name:
-                row.lock_badge.setObjectName(new_name)
-                row.lock_badge.style().unpolish(row.lock_badge)
-                row.lock_badge.style().polish(row.lock_badge)
-        if row.lock_btn is not None:
-            row.lock_btn.setText("Lock" if unlocked else "Unlock...")
-            row.lock_btn.setEnabled(not self._tx_busy)
+            row.widget.setReadOnly(not unlocked)
+            if row.lock_badge is not None:
+                row.lock_badge.setText("Unlocked" if unlocked else "Locked")
+                new_name = "badge_unlocked" if unlocked else "badge_locked"
+                if row.lock_badge.objectName() != new_name:
+                    row.lock_badge.setObjectName(new_name)
+                    row.lock_badge.style().unpolish(row.lock_badge)
+                    row.lock_badge.style().polish(row.lock_badge)
+            if row.lock_btn is not None:
+                row.lock_btn.setText("Lock" if unlocked else "Unlock...")
+                row.lock_btn.setEnabled(not self._tx_busy)
 
-        # If session timed out or locked while edits were pending, revert unauthorized edit
-        if was_unlocked and not unlocked and row.current_value() != row.initial_value:
-            row.widget.blockSignals(True)
-            row.widget.setText(row.initial_value)
-            row.widget.blockSignals(False)
-            self._validate_row(row)
+            # If session timed out or locked while edits were pending, revert unauthorized edit
+            if was_unlocked and not unlocked and row.current_value() != row.initial_value:
+                row.widget.blockSignals(True)
+                row.widget.setText(row.initial_value)
+                row.widget.blockSignals(False)
+                self._validate_row(row)
+
+        gem = self._rows.get("GEMINI_API_KEY")
+        if gem is not None and isinstance(gem.widget, QLineEdit):
+            has_existing = bool(gem.initial_value.strip())
+            unlocked = self.access_session.has(Level.SYSTEM) and not self._tx_busy
+            was_unlocked = not gem.widget.isReadOnly()
+
+            gem.widget.setReadOnly(self._tx_busy or (has_existing and not unlocked))
+            if gem.lock_badge is not None:
+                if unlocked:
+                    gem.lock_badge.setText("Unlocked")
+                    badge_name = "badge_unlocked"
+                elif not has_existing:
+                    gem.lock_badge.setText("First Entry")
+                    badge_name = "badge_locked"
+                else:
+                    gem.lock_badge.setText("Locked")
+                    badge_name = "badge_locked"
+                if gem.lock_badge.objectName() != badge_name:
+                    gem.lock_badge.setObjectName(badge_name)
+                    gem.lock_badge.style().unpolish(gem.lock_badge)
+                    gem.lock_badge.style().polish(gem.lock_badge)
+            if gem.lock_btn is not None:
+                gem.lock_btn.setText("Lock" if unlocked else "Unlock...")
+                gem.lock_btn.setEnabled(not self._tx_busy)
+            if gem.copy_btn is not None:
+                gem.copy_btn.setEnabled(not self._tx_busy)
+            if gem.clear_btn is not None:
+                gem.clear_btn.setEnabled(not self._tx_busy)
+
+            # Immediately mask & revert unauthorized pending changes on lock / expiration / logout
+            if not unlocked and has_existing:
+                if gem.widget.echoMode() != QLineEdit.EchoMode.Password:
+                    gem.widget.setEchoMode(QLineEdit.EchoMode.Password)
+                if gem.toggle_btn is not None and (gem.toggle_btn.isChecked() or gem.toggle_btn.text() != "Show"):
+                    gem.toggle_btn.blockSignals(True)
+                    gem.toggle_btn.setChecked(False)
+                    gem.toggle_btn.setText("Show")
+                    gem.toggle_btn.blockSignals(False)
+                if was_unlocked and gem.current_value() != gem.initial_value:
+                    gem.widget.blockSignals(True)
+                    gem.widget.setText(gem.initial_value)
+                    gem.widget.blockSignals(False)
+                    self._validate_row(gem)
 
     def _on_system_lock_clicked(self) -> None:
         if self.access_session.has(Level.ADMIN):

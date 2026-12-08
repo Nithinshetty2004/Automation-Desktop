@@ -3,8 +3,8 @@ import os
 from datetime import datetime
 from pathlib import Path
 
-import thana
-from extract import (
+from .excel import thana
+from .extract import (
     PARTY_FIELDS,
     PROPERTY_FIELDS,
     adopt_legacy,
@@ -12,7 +12,7 @@ from extract import (
     extracted_path,
     validate,
 )
-from util import log
+from .util import log
 
 
 def _s(value):

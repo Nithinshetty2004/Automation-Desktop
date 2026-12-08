@@ -6,11 +6,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from app.core.deed_lookup import DeedLookupError, find_deed_hint, parse_deed_no  # noqa: E402
-from session import StopRun  # noqa: E402
+from automation_engine.session import StopRun  # noqa: E402
 
 
 class DeedLookupTests(unittest.TestCase):
@@ -106,20 +106,25 @@ class RunnerSpecificDeedTests(unittest.TestCase):
         stubs = {
             "playwright": mock.MagicMock(),
             "playwright.sync_api": mock.MagicMock(),
-            "browser": mock.MagicMock(),
-            "login": mock.MagicMock(),
-            "extract": mock.MagicMock(),
-            "fill": mock.MagicMock(),
-            "Forms": mock.MagicMock(),
-            "thana": mock.MagicMock(),
+            "automation_engine.browser": mock.MagicMock(),
+            "automation_engine.login": mock.MagicMock(),
+            "automation_engine.extract": mock.MagicMock(),
+            "automation_engine.fill": mock.MagicMock(),
+            "automation_engine.forms": mock.MagicMock(),
+            "automation_engine.excel.thana": mock.MagicMock(),
         }
-        stubs["login"].login.return_value = True
-        stubs["browser"].launch_or_attach.return_value = (mock.MagicMock(), mock.MagicMock())
+        stubs["automation_engine.login"].login.return_value = True
+        stubs["automation_engine.browser"].launch_or_attach.return_value = (mock.MagicMock(), mock.MagicMock())
         with mock.patch.dict(sys.modules, stubs):
-            for mod in ("runner", "deed", "navigation", "Returned"):
-                sys.modules.pop(mod, None)
-            import deed
-            import runner
+            import automation_engine
+            for name in (
+                "runner", "deed", "navigation", "returned",
+                "config", "control", "state", "util",
+            ):
+                sys.modules.pop(f"automation_engine.{name}", None)
+                if hasattr(automation_engine, name):
+                    delattr(automation_engine, name)
+            from automation_engine import deed, runner
             self.runner = runner
             self.deed = deed
 
@@ -217,14 +222,14 @@ class RunnerSpecificDeedTests(unittest.TestCase):
         from app.core.excel_service import ExcelService
         from app.core.paths import Paths
         from app.core.safe_restart import SafeRestartService
-        from tests.test_d2_safe_restart import FakeController, SpyChromeManager
+        from tests.integration.test_d2_safe_restart import FakeController, SpyChromeManager
 
         env_path = self.home / ".env"
         env_path.write_text("PORTAL_USERNAME='u'\nPORTAL_PASSWORD='p'\nSYSTEM_ID=SYS-01\n", encoding="utf-8")
         paths = Paths(self.home)
         logger = AppLogger(paths.app_log_file, logs_dir=paths.logs_dir, env_path=env_path)
         ctl = FakeController(paths)
-        env_svc = EnvService(env_path, ROOT / ".env.example", paths.backups_dir, logger=logger)
+        env_svc = EnvService(env_path, ROOT / "config" / ".env.example", paths.backups_dir, logger=logger)
         excel_svc = ExcelService(self.home, paths.backups_dir, logger=logger)
         sr = SafeRestartService(ctl, env_svc, excel_svc, chrome_manager=SpyChromeManager(), logger=logger, auto_thread=False)
 

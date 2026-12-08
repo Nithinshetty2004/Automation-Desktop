@@ -8,8 +8,8 @@ import os
 import time
 from pathlib import Path
 
-from session import StopRun
-from util import log
+from .session import StopRun
+from .util import log
 
 _DIR = os.getenv("AUTOMATION_CONTROL_DIR")
 CONTROL = Path(_DIR) if _DIR else None

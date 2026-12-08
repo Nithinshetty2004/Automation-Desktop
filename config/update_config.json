@@ -1,0 +1,8 @@
+{
+  "repository": "",
+  "manifest_url": "",
+  "expected_publisher": "",
+  "require_signature": false,
+  "auto_check": true,
+  "check_interval_hours": 24
+}

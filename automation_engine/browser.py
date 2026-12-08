@@ -2,8 +2,8 @@ import subprocess
 import time
 from urllib.request import urlopen
 
-from config import CHROME_PATH, DEBUG_PORT, LOGIN_URL, PROFILE_DIR, TIMEOUT_MS
-from util import log
+from .config import CHROME_PATH, DEBUG_PORT, LOGIN_URL, PROFILE_DIR, TIMEOUT_MS
+from .util import log
 
 CDP_HTTP = f"http://127.0.0.1:{DEBUG_PORT}"
 

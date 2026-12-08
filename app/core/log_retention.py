@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import stat
 import threading
 import time
 from dataclasses import dataclass, field
@@ -63,6 +64,9 @@ class LogRetentionService:
         try:
             root = self.logs_dir.resolve()
             if candidate.is_symlink():
+                return False
+            st = os.lstat(candidate)
+            if getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
                 return False
             resolved = candidate.resolve()
             return resolved != root and resolved.is_relative_to(root)

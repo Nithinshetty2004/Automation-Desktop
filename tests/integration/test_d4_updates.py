@@ -1,0 +1,418 @@
+import json
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+from app.core.applog import AppLogger, LogQuery  # noqa: E402
+from app.core.controller import RunState, Snapshot  # noqa: E402
+from app.core.paths import Paths  # noqa: E402
+from app.core.update_downloader import DownloadError, download_installer  # noqa: E402
+from app.core.update_installer import evaluate_post_update_startup  # noqa: E402
+from app.core.update_manifest import ManifestValidationError, parse_manifest  # noqa: E402
+from app.core.update_service import UpdateConfig, UpdateService, UpdateState  # noqa: E402
+from app.core.update_verifier import compute_sha256, verify_installer  # noqa: E402
+from app.core.version_service import compare_versions, is_newer_version, is_version_below, parse_semver  # noqa: E402
+from app.ui.main_window import MainWindow  # noqa: E402
+from scripts.build_helpers.generate_release_manifest import generate_release_artifacts  # noqa: E402
+from tests.integration.test_d2_safe_restart import FakeController, wait_for  # noqa: E402
+
+
+def _make_fake_pe_bytes(size: int = 8192) -> bytes:
+    buf = bytearray(b"\x00" * max(2048, size))
+    buf[0:2] = b"MZ"
+    e_lfanew = 0x80
+    struct.pack_into("<I", buf, 0x3C, e_lfanew)
+    buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
+    return bytes(buf)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, status: int = 200, headers: dict[str, str] | None = None, drop_after: int | None = None):
+        self._body = body
+        self.status = status
+        self.headers = headers or {}
+        self._offset = 0
+        self._drop_after = drop_after
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            data = self._body[self._offset:]
+            self._offset = len(self._body)
+            return data
+        if self._drop_after is not None and self._offset >= self._drop_after:
+            raise urllib.error.URLError("simulated dropped connection mid-transfer")
+        end = min(len(self._body), self._offset + n)
+        if self._drop_after is not None and end > self._drop_after:
+            end = self._drop_after
+        chunk = self._body[self._offset:end]
+        self._offset = end
+        return chunk
+
+
+def _make_fake_urlopen(cfg: dict):
+    import urllib.error
+
+    def _fake_urlopen(req, timeout=15.0):
+        req_url = req.full_url if hasattr(req, "full_url") else str(req)
+        req_headers = {k.lower(): v for k, v in (req.header_items() if hasattr(req, "header_items") else [])}
+        req_auth = req_headers.get("authorization", "")
+        cfg["auth_headers_seen"].append(req_auth)
+        if cfg.get("required_auth") and req_auth != cfg["required_auth"]:
+            raise urllib.error.HTTPError(req_url, 401, "Unauthorized", {}, None)
+
+        if req_url.endswith("/latest.json"):
+            payload = cfg["manifest_bytes"]
+            return _FakeHTTPResponse(payload, status=200, headers={"Content-Length": str(len(payload))})
+
+        if req_url.endswith("/Automation-Setup.exe"):
+            data = cfg["installer_bytes"]
+            rng = req_headers.get("range", "")
+            if cfg.get("drop_first_request") and not cfg["dropped_once"]:
+                cfg["dropped_once"] = True
+                half = len(data) // 2
+                return _FakeHTTPResponse(
+                    data,
+                    status=200,
+                    headers={"Content-Length": str(len(data))},
+                    drop_after=half,
+                )
+            if rng.startswith("bytes="):
+                start = int(rng.split("=", 1)[1].split("-", 1)[0] or 0)
+                chunk = data[start:]
+                return _FakeHTTPResponse(
+                    chunk,
+                    status=206,
+                    headers={
+                        "Content-Range": f"bytes {start}-{len(data) - 1}/{len(data)}",
+                        "Content-Length": str(len(chunk)),
+                    },
+                )
+            return _FakeHTTPResponse(data, status=200, headers={"Content-Length": str(len(data))})
+
+        raise urllib.error.HTTPError(req_url, 404, "Not Found", {}, None)
+
+    return _fake_urlopen
+
+
+class UpdateSystemTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "data"
+        self.updates = self.root / "updates"
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "AUTOMATION_HOME": str(self.home),
+                "AUTOMATION_UPDATES_DIR": str(self.updates),
+            },
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+        self.paths = Paths(self.home)
+        self.paths.ensure_runtime_dirs()
+        (self.home / ".env").write_text("SYSTEM_ID=SYS-01\n", encoding="utf-8")
+        self.logger = AppLogger(self.paths.app_log_file, logs_dir=self.paths.logs_dir, env_path=self.paths.env_file)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_semver_and_manifest_validation(self):
+        self.assertEqual(compare_versions("v1.0.0", "1.0.0"), 0)
+        self.assertTrue(is_newer_version("1.1.0", "1.0.0"))
+        self.assertFalse(is_newer_version("1.0.0", "1.0.0"))
+        self.assertTrue(parse_semver("1.2.0-beta.1") < parse_semver("1.2.0"))
+        self.assertTrue(is_version_below("1.0.0", "1.1.0"))
+
+        with self.assertRaises(ManifestValidationError):
+            parse_manifest("{not json")
+        with self.assertRaises(ManifestValidationError):
+            parse_manifest({"version": "1.1.0", "release_date": "2026-12-08", "download_url": "https://example.com/a.exe", "sha256": "0" * 64})
+        with self.assertRaises(ManifestValidationError):
+            parse_manifest({"version": "1.1.0", "release_date": "2026-12-08", "download_url": "http://insecure.example.com/a.exe", "sha256": "a" * 64})
+
+        m = parse_manifest({
+            "version": "1.1.0",
+            "minimum_supported_version": "1.0.0",
+            "release_date": "2026-12-08T12:00:00Z",
+            "download_url": "https://github.com/org/repo/releases/download/v1.1.0/Automation-Setup.exe",
+            "sha256": "a" * 64,
+            "mandatory": True,
+            "release_notes": "Fixes",
+        })
+        self.assertEqual(m.version, "1.1.0")
+        self.assertTrue(m.mandatory)
+
+    def test_check_download_resume_verify_auth_and_update_service(self):
+        pe_bytes = _make_fake_pe_bytes(16384)
+        pe_sha = compute_sha256_bytes(pe_bytes)
+        manifest_obj = {
+            "version": "9.9.0",
+            "minimum_supported_version": "1.0.0",
+            "release_date": "2026-12-09T00:00:00Z",
+            "download_url": "https://github.com/example-owner/Automation/releases/download/v9.9.0/Automation-Setup.exe",
+            "sha256": pe_sha,
+            "mandatory": False,
+            "release_notes": "Important security and feature update.",
+        }
+        server_cfg = {
+            "manifest_bytes": json.dumps(manifest_obj).encode("utf-8"),
+            "installer_bytes": pe_bytes,
+            "drop_first_request": True,
+            "dropped_once": False,
+            "required_auth": "Bearer secret-release-token",
+            "auth_headers_seen": [],
+        }
+
+        now = [100000.0]
+        ctl = FakeController(self.paths)
+        cfg = UpdateConfig(
+            manifest_url="https://github.com/example-owner/Automation/releases/latest/download/latest.json"
+        )
+        svc = UpdateService(
+            paths=self.paths,
+            controller=ctl,
+            logger=self.logger,
+            config=cfg,
+            auth_header_provider=lambda: {"Authorization": "Bearer secret-release-token"},
+            clock=lambda: now[0],
+        )
+
+        with mock.patch("urllib.request.urlopen", side_effect=_make_fake_urlopen(server_cfg)):
+            # Unauthorized request fails cleanly without token
+            unauth_svc = UpdateService(paths=self.paths, controller=ctl, logger=self.logger, config=cfg)
+            st_unauth = unauth_svc.check_for_updates(force=True)
+            self.assertEqual(st_unauth.state, UpdateState.FAILED)
+
+            # Check does not download installer yet
+            st = svc.check_for_updates(force=True)
+            self.assertEqual(st.state, UpdateState.UPDATE_AVAILABLE)
+            self.assertEqual(st.latest_version, "9.9.0")
+            self.assertIsNone(st.installer_path)
+            self.assertFalse(svc.should_auto_check())  # within 24h cooldown
+            now[0] += 86401.0
+            self.assertTrue(svc.should_auto_check())
+
+            # Download resumes after dropped connection & verifies PE + SHA-256
+            prog_events = []
+            st_dl = svc.download_and_verify(progress_cb=prog_events.append)
+            self.assertEqual(st_dl.state, UpdateState.READY_TO_INSTALL)
+            self.assertTrue(st_dl.installer_path.is_file())
+            self.assertEqual(st_dl.installer_path.read_bytes(), pe_bytes)
+            self.assertEqual(st_dl.download_progress, 100)
+            self.assertFalse(st_dl.installer_path.resolve().is_relative_to(self.home.resolve()))
+            self.assertTrue(prog_events[-1].percent == 100)
+            self.assertGreaterEqual(len(server_cfg["auth_headers_seen"]), 3)
+
+            # Token must never be logged
+            for entry in self.logger.service.query(LogQuery()):
+                self.assertNotIn("secret-release-token", entry.message)
+
+            # Corrupted checksum must fail verification and refuse install
+            bad_manifest = parse_manifest({**manifest_obj, "sha256": "b" * 64})
+            bad_res = verify_installer(st_dl.installer_path, bad_manifest)
+            self.assertFalse(bad_res.valid)
+            self.assertIn("SHA-256 mismatch", bad_res.message)
+
+            # Authenticode enforcement fails cleanly when unsigned
+            sig_fail = verify_installer(
+                st_dl.installer_path,
+                st_dl.manifest,
+                expected_publisher="CN=Automation",
+                require_signature=True,
+                signature_checker=lambda _p, _pub: (False, "", "NotSigned"),
+            )
+            self.assertFalse(sig_fail.valid)
+
+            # Authenticode passes when valid signature & publisher match
+            sig_ok = verify_installer(
+                st_dl.installer_path,
+                st_dl.manifest,
+                expected_publisher="CN=Automation",
+                require_signature=True,
+                signature_checker=lambda _p, _pub: (True, "CN=Automation", "Valid"),
+            )
+            self.assertTrue(sig_ok.valid)
+
+            # Insufficient disk space check rejects safely
+            with self.assertRaises(DownloadError):
+                download_installer(
+                    manifest_obj["download_url"],
+                    self.updates / "space_test",
+                    headers={"Authorization": "Bearer secret-release-token"},
+                    min_free_margin_bytes=999_999_999,
+                    disk_usage_fn=lambda _p: type("U", (), {"free": 1024})(),
+                )
+
+    def test_safe_install_worker_handling_post_update_verification_and_data_preservation(self):
+        pe_bytes = _make_fake_pe_bytes(8192)
+        pe_path = self.updates / "Automation-Setup-9.9.0.exe"
+        self.updates.mkdir(parents=True, exist_ok=True)
+        pe_path.write_bytes(pe_bytes)
+        (self.home / "worklist.xlsx").write_text("user-worklist", encoding="utf-8")
+        (self.home / "THANA_NO.xlsx").write_text("user-thana", encoding="utf-8")
+        (self.home / "downloads" / "d1").mkdir(parents=True, exist_ok=True)
+        (self.home / "downloads" / "d1" / "file.pdf").write_bytes(b"%PDF")
+
+        manifest = parse_manifest({
+            "version": "9.9.0",
+            "minimum_supported_version": "1.0.0",
+            "release_date": "2026-12-09T00:00:00Z",
+            "download_url": "https://github.com/org/repo/releases/download/v9.9.0/Automation-Setup.exe",
+            "sha256": compute_sha256(pe_path),
+            "mandatory": False,
+            "release_notes": "Notes",
+        })
+        ctl = FakeController(self.paths)
+        svc = UpdateService(
+            paths=self.paths,
+            controller=ctl,
+            logger=self.logger,
+            config=UpdateConfig(manifest_url="https://github.com/org/repo/releases/latest/download/latest.json"),
+        )
+        with svc._lock:
+            svc._status.manifest = manifest
+            svc._status.latest_version = manifest.version
+            svc._status.installer_path = pe_path
+            svc._status.state = UpdateState.READY_TO_INSTALL
+
+        # 1. Manual submission pending -> postpones safely without force-killing
+        ctl.state = RunState.WAITING_MANUAL
+        st_manual = svc.install_and_restart(wait_timeout_s=1.0)
+        self.assertEqual(st_manual.state, UpdateState.READY_TO_INSTALL)
+        self.assertIn("manual", st_manual.error_message.lower())
+
+        # 2. Worker refuses to stop -> graceful stop requested, postpones without force-kill
+        ctl.state = RunState.RUNNING
+        ctl.request_stop = mock.MagicMock()
+        st_timeout = svc.install_and_restart(wait_timeout_s=0.3)
+        ctl.request_stop.assert_called_once()
+        self.assertEqual(st_timeout.state, UpdateState.READY_TO_INSTALL)
+        self.assertIn("postponed", st_timeout.error_message.lower())
+
+        # 3. Worker stops cleanly -> writes apply_update.cmd, records pending_update, launches helper, preserves data/
+        ctl.state = RunState.STOPPED
+        launched_scripts = []
+        closed = []
+        st_go = svc.install_and_restart(
+            on_request_app_close=lambda: closed.append(True),
+            launcher=lambda s: launched_scripts.append(s),
+            target_exe=Path(r"C:\Fake\Automation.exe"),
+            install_dir=Path(r"C:\Fake"),
+        )
+        self.assertEqual(st_go.state, UpdateState.RESTARTING)
+        self.assertEqual(closed, [True])
+        self.assertEqual(len(launched_scripts), 1)
+        cmd_text = launched_scripts[0].read_text(encoding="utf-8")
+        self.assertIn("/SILENT /CLOSEAPPLICATIONS /NORESTART", cmd_text)
+        self.assertTrue((self.updates / "pending_update.json").is_file())
+        self.assertTrue((self.home / "worklist.xlsx").is_file())
+        self.assertTrue((self.home / "downloads" / "d1" / "file.pdf").is_file())
+
+        # 4. Post-update startup evaluation handles failure & success cleanly
+        (self.updates / "last_install_exit_code.txt").write_text("1", encoding="utf-8")
+        fail_outcome = evaluate_post_update_startup("1.0.0", self.updates, logger=self.logger, system_id="SYS-01")
+        self.assertTrue(fail_outcome.had_pending)
+        self.assertFalse(fail_outcome.succeeded)
+
+        # Success case
+        from app.core.update_installer import record_pending_update
+        record_pending_update(self.updates, "1.0.0", "9.9.0", pe_path, system_id="SYS-01")
+        (self.updates / "last_install_exit_code.txt").write_text("0", encoding="utf-8")
+        ok_outcome = evaluate_post_update_startup("9.9.0", self.updates, logger=self.logger, system_id="SYS-01")
+        self.assertTrue(ok_outcome.had_pending)
+        self.assertTrue(ok_outcome.succeeded)
+
+    def test_release_manifest_generator_and_ui_updates_tab(self):
+        fake_setup = self.root / "release_out" / "Automation-Setup.exe"
+        fake_setup.parent.mkdir(parents=True)
+        fake_setup.write_bytes(_make_fake_pe_bytes(4096))
+        disk_ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+
+        m_path, s_path, c_path = generate_release_artifacts(
+            version=disk_ver,
+            installer_path=fake_setup,
+            repo="example-owner/Automation",
+            output_dir=fake_setup.parent,
+            verify_version_file=True,
+        )
+        parsed = parse_manifest(m_path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed.version, disk_ver)
+        self.assertEqual(parsed.sha256, compute_sha256(fake_setup))
+        self.assertTrue(s_path.is_file())
+        self.assertTrue(c_path.is_file())
+
+        # UI test: Update Available triggers Dashboard banner + Updates tab button visibility
+        manifest_up = parse_manifest({
+            "version": "9.9.0",
+            "minimum_supported_version": "1.0.0",
+            "release_date": "2026-12-09T00:00:00Z",
+            "download_url": "https://github.com/example-owner/Automation/releases/download/v9.9.0/Automation-Setup.exe",
+            "sha256": compute_sha256(fake_setup),
+            "mandatory": False,
+            "release_notes": "UI release notes text",
+        })
+        ctl = FakeController(self.paths)
+        usvc = UpdateService(
+            paths=self.paths,
+            controller=ctl,
+            logger=self.logger,
+            config=UpdateConfig(
+                manifest_url="https://github.com/example-owner/Automation/releases/latest/download/latest.json",
+                auto_check=False,
+            ),
+            manifest_fetcher=lambda _u, headers=None: manifest_up,
+        )
+        win = MainWindow(ctl=ctl, update_service=usvc)
+        try:
+            win.updates_tab.check_updates_async(force=True)
+            self.assertTrue(
+                wait_for(lambda: (self.app.processEvents(), not win.updates_tab._busy)[1], timeout=4.0)
+            )
+            self.app.processEvents()
+            self.assertEqual(win.updates_tab.fields["status"].text(), "Update Available")
+            self.assertEqual(win.updates_tab.fields["latest"].text(), "9.9.0")
+            self.assertTrue(win.updates_tab.btn_download.isVisibleTo(win.updates_tab))
+            self.assertFalse(win.updates_tab.btn_restart_update.isVisibleTo(win.updates_tab))
+            self.assertIn("9.9.0", win.dashboard.update_banner_lbl.text())
+        finally:
+            win.timer.stop()
+            win.files_tab.shutdown()
+            win.updates_tab.shutdown()
+            win.safe_restart.shutdown()
+            win.close()
+            self.app.processEvents()
+
+
+def compute_sha256_bytes(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest().lower()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

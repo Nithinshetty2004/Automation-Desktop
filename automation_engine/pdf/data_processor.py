@@ -13,22 +13,21 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from deed_crop_and_enhance import process_pdf as crop_pdf
+from app.core.paths import Paths, resource_path
+from .deed_crop_and_enhance import process_pdf as crop_pdf
 
 
 # ============================================================
 # PATHS
 # ============================================================
 
-BASE_DIR = Path(__file__).resolve().parent
-PROJECT_DIR = BASE_DIR.parent
+_PATHS = Paths()
+DOWNLOADS_DIR = _PATHS.out_dir
+OUTPUT_DIR = _PATHS.processor_output_dir
+CROPS_DIR = _PATHS.crops_dir  # data/crops/<pdf stem>/, rebuilt on every run
+PROMPT_FILE = resource_path("prompt.txt")
 
-DOWNLOADS_DIR = PROJECT_DIR / "downloads"
-OUTPUT_DIR = BASE_DIR / "output"
-CROPS_DIR = BASE_DIR / "crops"  # crops/<pdf stem>/, rebuilt on every run
-PROMPT_FILE = BASE_DIR / "prompt.txt"
-
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(_PATHS.env_file, override=False)
 
 API_KEY = os.getenv("GEMINI_API_KEY", "")
 
@@ -772,7 +771,7 @@ def process_pdf(client, pdf_path, model, output_dir, cache_name):
 # MAIN
 # ============================================================
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description="PDF deed extraction using Gemini")
 
     parser.add_argument("--input", default=str(DOWNLOADS_DIR),
@@ -792,9 +791,10 @@ def main():
     parser.add_argument("--delete-cache", action="store_true",
                         help="Delete the prompt cache after processing")
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    if not API_KEY:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip() or API_KEY
+    if not api_key:
         raise RuntimeError("GEMINI_API_KEY missing from .env")
 
     input_path = Path(args.input)
@@ -819,7 +819,7 @@ def main():
         print(f"No PDFs found in {input_path}")
         return
 
-    client = genai.Client(api_key=API_KEY)
+    client = genai.Client(api_key=api_key)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
