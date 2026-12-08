@@ -122,3 +122,88 @@ $python = ".\DA\Scripts\python.exe"
 
 Development mode uses the repository's ./data directory. Avoid running it
 against production records when you only intend to test the UI.
+
+9. GitHub releases and app updates - plain-language guide
+---------------------------------------------------------
+Think of a GitHub Release as the public download shelf for the app. When the
+app checks for an update, it reads latest.json from that shelf. That small
+file tells the app the newest version, release notes, where the installer is,
+and what its SHA-256 checksum should be. The app downloads and verifies the
+installer before offering to install it.
+
+How the pieces connect:
+
+1. VERSION is the version number built into the app, for example 1.0.0.
+2. A Git tag such as v1.0.1 tells GitHub Actions, "build and publish version
+   1.0.1".
+3. GitHub Actions checks that VERSION says 1.0.1, runs the tests, builds the
+   EXE and installer, and creates latest.json plus its checksum file.
+4. The workflow attaches Automation-Setup.exe, latest.json,
+   SHA256SUMS.txt, and CHANGELOG.md to the GitHub Release.
+5. The app checks that release for a newer version and guides the user through
+   downloading and installing it. It verifies the installer and preserves
+   user data.
+
+This repository is planned to be public while updates are being delivered.
+The app's default URL is:
+
+https://github.com/Nithinshetty2004/Automation-Desktop/releases/latest/download/latest.json
+
+Leave the GitHub Actions variable RELEASE_REPO unset to use this repository.
+Because the repository is public, clients can download the manifest and
+installer without a GitHub login. Keep it public while users need to receive
+the update. If you make it private again, app update checks and downloads will
+stop working; the app does not contain a GitHub password or token.
+
+How to prepare a new update:
+
+1. Finish and test the code changes. Run section 2. Section 3 is optional for
+   a local EXE test; GitHub Actions builds the release files itself.
+2. Pick the next version. Example only: if the current version is 1.0.0,
+   choose 1.0.1. Put that exact number in VERSION (no leading "v").
+3. Add release notes to CHANGELOG.md under a heading like ## [1.0.1].
+4. Review and stage the release files. If source or test changes are part of
+   this release, stage those exact files too; avoid adding unrelated files:
+
+$version = "1.0.1"
+git status --short
+git add VERSION CHANGELOG.md
+# Also stage each intended source/test file by its exact path, if applicable.
+git diff --cached --stat
+git commit -m "Release v$version"
+git push origin main
+
+5. Create and push a matching tag:
+
+git tag "v$version"
+git push origin "v$version"
+
+The tag must match VERSION: VERSION is 1.0.1 and the tag is v1.0.1. Pushing
+the tag starts the release workflow, so do this only when you are ready to
+publish. The workflow tests and builds the release, then publishes the files
+to this repository's GitHub Releases. Watch the run under the GitHub Actions
+tab; only tell users to update after it succeeds and the release assets are
+visible.
+
+How users receive it:
+
+- The app checks automatically when update checking is enabled (the current
+  interval is 24 hours), or the user can open Updates and click "Check for
+  Updates".
+- If an update is found, the user can click "Download Update", then
+  "Install Update" or "Restart and Update". The worker is stopped safely,
+  the installer is checked, and user data is preserved.
+- Users can also download Automation-Setup.exe from the public GitHub Release
+  and run it manually.
+
+A workflow_dispatch run from a branch is only a build/test run; it does not
+publish a GitHub Release. Pushing a version tag is what publishes.
+
+Keep RELEASE_REPO unset for this repository. Setting it to a different
+OWNER/REPO only changes the URLs written into the app and latest.json; the
+current release workflow still publishes to the repository where it runs.
+Using a separate release repository requires changing the workflow too.
+
+Optional: code signing can be configured with the GitHub Actions secrets
+CODESIGN_PFX_BASE64 and CODESIGN_PFX_PASSWORD. Never put certificate data or
+passwords in commands.txt or in the app.
