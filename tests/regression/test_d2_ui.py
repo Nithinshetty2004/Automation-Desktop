@@ -62,7 +62,7 @@ class D2UiTests(unittest.TestCase):
             clock=lambda: self.now[0],
         )
         self.ctl = Controller(Paths(self.home))
-        self.win = MainWindow(ctl=self.ctl, access_session=self.session)
+        self.win = MainWindow(ctl=self.ctl, access_session=self.session, workspace_root=self.home)
 
     def tearDown(self):
         self.win.timer.stop()
@@ -75,7 +75,7 @@ class D2UiTests(unittest.TestCase):
     def test_tabs_and_typed_controls(self):
         nav_keys = [
             "overview", "automation", "deeds", "downloads", "terminal", "logs",
-            "files", "env", "updates", "security", "settings",
+            "files", "explorer", "env", "updates", "security", "settings",
         ]
         self.assertEqual(list(self.win.pages), nav_keys)
         self.win.sidebar.buttons["automation"].click()
@@ -123,6 +123,39 @@ class D2UiTests(unittest.TestCase):
         page.btn_lock.click()
         self.assertFalse(self.session.session_info()["active"])
         self.assertTrue(page.status_badge.text().endswith("Locked"))
+
+    def test_explorer_master_key_browses_all_application_folders(self):
+        downloads = self.home / "downloads"
+        nested = downloads / "nested"
+        nested.mkdir(parents=True, exist_ok=True)
+        (nested / "visible.txt").write_text("workspace file", encoding="utf-8")
+        page = self.win.explorer_page
+        self.assertFalse(page.empty_state.isHidden())
+
+        with mock.patch(
+            "app.ui.pages.explorer_page.QInputDialog.getText",
+            return_value=("MAST-AAAA-BBBB-CCCC", True),
+        ):
+            page.btn_master.click()
+
+        self.assertTrue(self.session.has(access.Level.MASTER))
+        root_names = {
+            page.table.item(row, 0).text()
+            for row in range(page.table.rowCount())
+        }
+        self.assertIn(".env", root_names)
+        self.assertIn("downloads", root_names)
+
+        page._current_rel = "downloads"
+        page.refresh()
+        self.assertIn(
+            "nested",
+            {page.table.item(row, 0).text() for row in range(page.table.rowCount())},
+        )
+        self.session.lock()
+        page.sync_access_state()
+        self.assertEqual(page.table.rowCount(), 0)
+        self.assertFalse(page.empty_state.isHidden())
 
     def test_environment_settings_are_grouped_searchable_and_preserve_hidden_edits(self):
         env = self.win.env_tab
@@ -261,7 +294,12 @@ class D2UiTests(unittest.TestCase):
             clock=lambda: self.now[0],
             auto_thread=False,
         )
-        win2 = MainWindow(ctl=fake_ctl, access_session=self.session, safe_restart=sr)
+        win2 = MainWindow(
+            ctl=fake_ctl,
+            access_session=self.session,
+            safe_restart=sr,
+            workspace_root=self.home,
+        )
         try:
             fake_ctl.start()
             doc = win2.env_service.load()

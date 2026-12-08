@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 
 class PageHeader(QWidget):
@@ -8,6 +8,7 @@ class PageHeader(QWidget):
 
     def __init__(self, title: str, description: str = "", parent=None):
         super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         root = QHBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 4)
         root.setSpacing(12)

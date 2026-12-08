@@ -28,6 +28,7 @@ NAV_ITEMS: list[NavItem] = [
     NavItem("terminal", "Terminal", "terminal", "Live worker stdout/stderr console and stream controls"),
     NavItem("logs", "Logs", "logs", "Searchable centralized JSONL log explorer and export"),
     NavItem("files", "Files", "files", "Worklist, Thana lookup workbooks, and backup restoration"),
+    NavItem("explorer", "Explorer", "files", "Master-key-gated browsing and management of application folders"),
     NavItem("env", "Environment", "env", "Structured .env configuration editor with key protection"),
     NavItem("updates", "Updates", "updates", "GitHub release check, verified download, and safe upgrade"),
     NavItem("security", "Access & Security", "security", "Session lock levels, expiration timer, and controls"),
@@ -95,10 +96,10 @@ class Sidebar(QFrame):
         nav_host.setStyleSheet("background: transparent;")
         nav_l = QVBoxLayout(nav_host)
         nav_l.setContentsMargins(0, 2, 0, 2)
-        nav_l.setSpacing(3)
+        nav_l.setSpacing(2)
 
         for item in NAV_ITEMS:
-            btn = QPushButton(item.label, objectName="nav_item")
+            btn = QPushButton(item.label.replace("&", "&&"), objectName="nav_item")
             btn.setCheckable(False)
             btn.setIconSize(QSize(17, 17))
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -154,9 +155,9 @@ class Sidebar(QFrame):
         self.logo_lbl.setVisible(True)
 
         for key, btn in self.buttons.items():
-            label = btn.property("nav_label") or ""
+            label = str(btn.property("nav_label") or "").replace("&", "&&")
             btn.setText("" if self._collapsed else f"  {label}")
-            btn.setStyleSheet("text-align: center; padding: 8px;" if self._collapsed else "")
+            btn.setStyleSheet("text-align: center; padding: 7px;" if self._collapsed else "")
 
         self.btn_toggle.setIcon(
             get_icon("chevron-right" if self._collapsed else "chevron-left", TEXT_SECONDARY, 15)

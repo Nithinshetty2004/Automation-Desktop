@@ -9,7 +9,7 @@ KDF = {"n": 2 ** 14, "r": 8, "p": 1, "dklen": 32}
 class Level(str, Enum):
     ADMIN = "admin"      # change SYSTEM_ID
     SYSTEM = "system"    # delete in the downloads folder (one key per system id)
-    MASTER = "master"    # everything, all folders
+    MASTER = "master"    # all protected application operations and workspace folders
 
 
 def normalize(code):

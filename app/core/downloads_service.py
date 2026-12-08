@@ -1,5 +1,4 @@
 import os
-import stat
 import subprocess
 import sys
 import time
@@ -8,6 +7,7 @@ from pathlib import Path
 
 from .access import AccessSession, Level
 from .applog import AppLogger
+from .filesystem import is_reparse_or_symlink as _is_reparse_or_symlink
 
 
 class DownloadsError(RuntimeError):
@@ -73,19 +73,6 @@ class DeleteResult:
     failed: list[tuple[Path, str]] = field(default_factory=list)
     total_files: int = 0
     total_bytes: int = 0
-
-
-def _is_reparse_or_symlink(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-        st = os.lstat(path)
-        attrs = getattr(st, "st_file_attributes", 0)
-        if attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400):
-            return True
-    except OSError:
-        return False
-    return False
 
 
 def _default_trash(path_str: str) -> None:

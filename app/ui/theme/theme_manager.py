@@ -4,9 +4,21 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication, QWidget
 
+from ...core.paths import app_root
 from .tokens import ACCENT_PRIMARY, ACCENT_SOFT_MAP
 
-_QSS_PATH = Path(__file__).resolve().with_name("light.qss")
+
+def _locate_qss() -> Path:
+    here = Path(__file__).resolve().with_name("light.qss")
+    if here.is_file():
+        return here
+    bundled = app_root() / "app" / "ui" / "theme" / "light.qss"
+    if bundled.is_file():
+        return bundled
+    return here
+
+
+_QSS_PATH = _locate_qss()
 
 _FALLBACK_QSS = ""
 if _QSS_PATH.is_file():
@@ -16,7 +28,8 @@ if _QSS_PATH.is_file():
 def render_stylesheet(accent_color: str = ACCENT_PRIMARY) -> str:
     accent = accent_color if accent_color in ACCENT_SOFT_MAP else ACCENT_PRIMARY
     hover, soft = ACCENT_SOFT_MAP.get(accent, ("#1D4ED8", "#EFF6FF"))
-    raw = _QSS_PATH.read_text(encoding="utf-8") if _QSS_PATH.is_file() else _FALLBACK_QSS
+    qss_file = _locate_qss()
+    raw = qss_file.read_text(encoding="utf-8") if qss_file.is_file() else _FALLBACK_QSS
     return (
         raw.replace("{{ACCENT}}", accent)
         .replace("{{ACCENT_HOVER}}", hover)

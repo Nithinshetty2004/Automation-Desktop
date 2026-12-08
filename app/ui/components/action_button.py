@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from PySide6.QtCore import QSize
 from PySide6.QtWidgets import QPushButton
 
 from ..theme.icons import get_icon
@@ -27,7 +28,8 @@ def ActionButton(
 
     if icon_name:
         color = "#FFFFFF" if variant in ("primary", "accent") else ("#DC2626" if variant == "danger" else "#475569")
-        btn.setIcon(get_icon(icon_name, color, 15))
+        btn.setIcon(get_icon(icon_name, color, 15, pad_right=4))
+        btn.setIconSize(QSize(19, 15))
     if tooltip:
         btn.setToolTip(tooltip)
     return btn

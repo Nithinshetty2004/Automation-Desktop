@@ -29,6 +29,12 @@ Windows desktop application controlling the Bihar e-Nibandhan deed-processing au
 .\DA\Scripts\python.exe app_main.py
 ```
 
+## Master Access & Workspace Explorer
+
+The Master Access Key unlocks protected application features and the **Explorer** page. Explorer is rooted at the repository directory in development and the application installation directory in a compiled build. It supports browsing, opening files with their default app, creating, copying, moving, renaming, and sending selected items to the Windows Recycle Bin after confirmation.
+
+Explorer access is confined to that application root, rejects symlink/junction paths, and follows the current Windows account's permissions. It does not grant access to arbitrary folders elsewhere on the PC or bypass Windows access controls. The app's separate writable data directory remains available through its existing management pages.
+
 ## Production Build & Installer
 
 ```powershell

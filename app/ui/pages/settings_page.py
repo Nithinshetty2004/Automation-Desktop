@@ -29,12 +29,9 @@ class SettingsPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 20)
         root.setSpacing(14)
-        root.addWidget(PageHeader(
-            "Settings",
-            "Personalize the desktop interface. These preferences are stored in data/preferences.json, not .env.",
-        ))
 
         self.accent_combo = QComboBox()
+        self.accent_combo.setMaximumWidth(280)
         for name, color, _hover in ACCENT_PALETTE:
             self.accent_combo.addItem(name, color)
 
@@ -44,20 +41,25 @@ class SettingsPage(QWidget):
         self.auto_updates = QCheckBox("Check for updates when the application starts")
         self.terminal_follow = QCheckBox("Follow the latest terminal output")
         self.terminal_font = QSpinBox()
+        self.terminal_font.setMaximumWidth(140)
         self.terminal_font.setRange(8, 16)
         self.terminal_font.setSuffix(" pt")
         self.page_size = QComboBox()
+        self.page_size.setMaximumWidth(220)
         for size in VALID_PAGE_SIZES:
             self.page_size.addItem(f"{size} rows", size)
 
         visual_card = self._card("Appearance")
         visual_form = QFormLayout()
+        visual_form.setHorizontalSpacing(24)
+        visual_form.setVerticalSpacing(10)
         visual_form.addRow("Accent color", self.accent_combo)
         visual_card.layout().addLayout(visual_form)
         root.addWidget(visual_card)
 
         behavior_card = self._card("Application Behavior")
         behavior_layout = QVBoxLayout()
+        behavior_layout.setSpacing(8)
         for checkbox in (
             self.sidebar_collapsed,
             self.notifications_enabled,
@@ -70,6 +72,8 @@ class SettingsPage(QWidget):
 
         usability_card = self._card("Terminal and Tables")
         usability_form = QFormLayout()
+        usability_form.setHorizontalSpacing(24)
+        usability_form.setVerticalSpacing(10)
         usability_form.addRow("Default table page size", self.page_size)
         usability_form.addRow("Terminal font size", self.terminal_font)
         usability_form.addRow("", self.terminal_follow)

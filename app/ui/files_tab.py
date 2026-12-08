@@ -107,8 +107,9 @@ class ExcelCard(QFrame):
         root.addWidget(self.error_lbl)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         self.btn_refresh = ActionButton("Refresh", "secondary", "updates", parent=self)
-        self.btn_upload = ActionButton("Upload Replacement .xlsx...", "primary", parent=self)
+        self.btn_upload = ActionButton("Upload .xlsx...", "primary", parent=self)
         self.btn_refresh.clicked.connect(on_refresh)
         self.btn_upload.clicked.connect(lambda: on_upload(self.kind))
         btn_row.addWidget(self.btn_refresh)

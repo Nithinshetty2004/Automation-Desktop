@@ -116,6 +116,7 @@ def build(
     env_example = ROOT / "config" / ".env.example"
     version_file = ROOT / "VERSION"
     resources_dir = ROOT / "resources"
+    light_qss = ROOT / "app" / "ui" / "theme" / "light.qss"
 
     cmd = [
         sys.executable,
@@ -156,6 +157,7 @@ def build(
         "--noinclude-custom-mode=pymupdf.mupdf:bytecode",
         "--noinclude-custom-mode=sympy:bytecode",
         f"--include-data-dir={resources_dir}=resources",
+        f"--include-data-file={light_qss}=app/ui/theme/light.qss",
         f"--include-data-file={env_example}=config/.env.example",
         f"--include-data-file={update_cfg_out}=config/update_config.json",
         f"--include-data-file={version_file}=VERSION",

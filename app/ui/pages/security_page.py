@@ -22,10 +22,6 @@ class SecurityPage(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 20)
         root.setSpacing(14)
-        root.addWidget(PageHeader(
-            "Access & Security",
-            "Manage access sessions. Credentials and stored hashes are never displayed.",
-        ))
 
         session_card = QFrame(objectName="card")
         card_layout = QVBoxLayout(session_card)

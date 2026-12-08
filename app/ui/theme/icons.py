@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import QByteArray, Qt
+from PySide6.QtCore import QByteArray, QRectF, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
@@ -32,7 +32,7 @@ _SVG_PATHS: dict[str, str] = {
 }
 
 
-def get_icon(name: str, color: str = "#64748B", size: int = 18) -> QIcon:
+def get_icon(name: str, color: str = "#64748B", size: int = 18, pad_right: int = 0) -> QIcon:
     body = _SVG_PATHS.get(name, _SVG_PATHS["info"])
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" '
@@ -41,12 +41,15 @@ def get_icon(name: str, color: str = "#64748B", size: int = 18) -> QIcon:
     )
     renderer = QSvgRenderer(QByteArray(svg.encode("utf-8")))
     icon = QIcon()
+    width = size + max(0, int(pad_right))
+    target_rect = QRectF(0, 0, size, size)
     for scale in (1, 2):
-        px = QPixmap(size * scale, size * scale)
+        px = QPixmap(int(width * scale), int(size * scale))
         px.fill(Qt.GlobalColor.transparent)
         px.setDevicePixelRatio(scale)
         painter = QPainter(px)
-        renderer.render(painter)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        renderer.render(painter, target_rect)
         painter.end()
         icon.addPixmap(px)
     return icon

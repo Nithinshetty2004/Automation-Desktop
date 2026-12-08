@@ -64,7 +64,7 @@ class D3UiTests(unittest.TestCase):
         }
         self.session = access.AccessSession(access.LocalBackend(self.access_data), timeout_s=300)
         self.ctl = Controller(Paths(self.home))
-        self.win = MainWindow(ctl=self.ctl, access_session=self.session)
+        self.win = MainWindow(ctl=self.ctl, access_session=self.session, workspace_root=self.home)
 
     def tearDown(self):
         self.win.timer.stop()

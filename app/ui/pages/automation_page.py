@@ -186,8 +186,8 @@ class AutomationPage(QWidget):
             "RUN_ID", "Start Time", "End Time", "Processing Mode",
             "Total Deeds", "Successful", "Failed / Review", "Final Status",
         ])
-        self.hist_table.setMinimumHeight(240)
-        for c, w in ((0, 120), (1, 145), (2, 145), (4, 85), (5, 85), (6, 95), (7, 130)):
+        self.hist_table.setMinimumHeight(220)
+        for c, w in ((0, 115), (1, 145), (2, 145), (4, 85), (5, 85), (6, 120), (7, 125)):
             self.hist_table.setColumnWidth(c, w)
         self.hist_table.horizontalHeader().setSectionResizeMode(3, self.hist_table.horizontalHeader().ResizeMode.Stretch)
         hl.addWidget(self.hist_table, 1)

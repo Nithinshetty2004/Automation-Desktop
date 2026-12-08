@@ -16,11 +16,12 @@ from ..core.downloads_service import DownloadsService
 from ..core.env_service import EnvService
 from ..core.excel_service import ExcelService
 from ..core.log_retention import LogRetentionService
-from ..core.paths import APP_NAME, asset
+from ..core.paths import APP_NAME, app_root, asset
 from ..core.preferences import PreferencesService, UserPreferences
 from ..core.safe_restart import RestartPhase, SafeRestartService, SafeRestartStatus
 from ..core.update_service import UpdateService, UpdateState, UpdateStatus
 from ..core.version_service import load_version_info
+from ..core.workspace_files_service import WorkspaceFilesService
 from .components import NAV_ITEMS, Sidebar, ToastManager, TopBar
 from .theme import STATE_STYLE
 from .theme.tokens import TEXT_SECONDARY
@@ -29,6 +30,7 @@ from .pages.automation_page import AutomationPage
 from .pages.deeds_page import DeedsPage
 from .pages.downloads_page import DownloadsPage
 from .pages.environment_page import EnvironmentPage
+from .pages.explorer_page import ExplorerPage
 from .pages.files_page import FilesPage
 from .pages.logs_page import LogsPage
 from .pages.overview_page import OverviewPage
@@ -401,6 +403,7 @@ class MainWindow(QMainWindow):
         retention_service=None,
         crops_cleanup=None,
         update_service=None,
+        workspace_root=None,
     ):
         super().__init__()
         self.ctl = ctl or Controller()
@@ -413,6 +416,11 @@ class MainWindow(QMainWindow):
         self.log_service.migrate_legacy_run_logs(self.ctl.paths.returned_dir)
 
         self.access_session = access_session or AccessSession(LocalBackend(), timeout_s=300)
+        self.workspace_files_service = WorkspaceFilesService(
+            root=workspace_root or app_root(),
+            access_session=self.access_session,
+            logger=self.logger,
+        )
         self.env_service = EnvService(
             env_path=self.ctl.paths.env_file,
             example_path=self.ctl.paths.env_example_file,
@@ -564,6 +572,11 @@ class MainWindow(QMainWindow):
             on_after_apply=self.refresh,
             on_toast=self.show_toast,
         )
+        self.explorer_page = ExplorerPage(
+            self.workspace_files_service,
+            self.access_session,
+            on_toast=self.show_toast,
+        )
         self.security_page = SecurityPage(
             self.access_session,
             get_system_id=lambda: self.ctl.paths.system_id,
@@ -587,6 +600,7 @@ class MainWindow(QMainWindow):
             "terminal": self.terminal,
             "logs": self.logs_page,
             "files": self.files_tab,
+            "explorer": self.explorer_page,
             "env": self.env_tab,
             "updates": self.updates_tab,
             "security": self.security_page,
@@ -768,6 +782,7 @@ class MainWindow(QMainWindow):
         self.automation_page.refresh(snap, restart_status=rst)
         self.restart_banner.update_status(rst)
         self.downloads_tab.sync_access_state(snap.system_id)
+        self.explorer_page.sync_access_state()
         self.security_page.refresh()
 
         worker_label, worker_tone = STATE_STYLE.get(snap.state.value, ("Stopped", TEXT_SECONDARY))
@@ -844,6 +859,7 @@ class MainWindow(QMainWindow):
         self.env_tab.sync_access_state()
         snap = self.ctl.snapshot()
         self.downloads_tab.sync_access_state(snap.system_id)
+        self.explorer_page.sync_access_state()
         run_id = getattr(self.ctl, "_info", {}).get("run_id", "") if hasattr(self.ctl, "_info") else ""
         self.crops_cleanup.sync_worker(snap.state, snap.system_id, run_id)
         self.deeds_tab.poll_changes()
@@ -867,6 +883,7 @@ class MainWindow(QMainWindow):
                 return
         self.access_session.lock()
         self.env_tab.sync_access_state()
+        self.explorer_page.sync_access_state()
         self.retention_service.stop()
         self.crops_cleanup.shutdown()
         self.deeds_tab.shutdown()

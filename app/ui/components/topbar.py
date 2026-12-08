@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from ..theme.icons import get_icon
@@ -17,11 +17,11 @@ class TopBar(QFrame):
 
     def __init__(self, parent=None):
         super().__init__(parent, objectName="topbar")
-        self.setFixedHeight(62)
+        self.setFixedHeight(60)
 
         root = QHBoxLayout(self)
         root.setContentsMargins(20, 8, 20, 8)
-        root.setSpacing(12)
+        root.setSpacing(8)
 
         left = QVBoxLayout()
         left.setContentsMargins(0, 0, 0, 0)
@@ -42,27 +42,35 @@ class TopBar(QFrame):
         root.addLayout(left, 1)
 
         self.worker_badge = StatusBadge("Stopped", "neutral")
-        root.addWidget(self.worker_badge)
+        self.worker_badge.pill.setFixedHeight(28)
+        root.addWidget(self.worker_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.sys_chip = QLabel("SYSTEM: Unset", objectName="badge_locked")
-        root.addWidget(self.sys_chip)
+        self.sys_chip.setFixedHeight(28)
+        self.sys_chip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(self.sys_chip, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.lock_btn = QPushButton("Locked", objectName="small")
-        self.lock_btn.setIcon(get_icon("lock", TEXT_SECONDARY, 14))
+        self.lock_btn.setFixedHeight(28)
+        self.lock_btn.setIcon(get_icon("lock", TEXT_SECONDARY, 14, pad_right=4))
+        self.lock_btn.setIconSize(QSize(18, 14))
         self.lock_btn.setToolTip("Open Access & Security status")
         self.lock_btn.clicked.connect(self.security_clicked.emit)
-        root.addWidget(self.lock_btn)
+        root.addWidget(self.lock_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.notif_btn = QPushButton("0", objectName="small")
-        self.notif_btn.setIcon(get_icon("bell", TEXT_SECONDARY, 14))
+        self.notif_btn.setFixedHeight(28)
+        self.notif_btn.setIcon(get_icon("bell", TEXT_SECONDARY, 14, pad_right=4))
+        self.notif_btn.setIconSize(QSize(18, 14))
         self.notif_btn.setToolTip("Recent notifications")
         self.notif_btn.clicked.connect(self.notifications_clicked.emit)
-        root.addWidget(self.notif_btn)
+        root.addWidget(self.notif_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.btn_about = QPushButton("About", objectName="small")
+        self.btn_about.setFixedHeight(28)
         self.btn_about.setToolTip("Installed version and runtime directories")
         self.btn_about.clicked.connect(self.about_clicked.emit)
-        root.addWidget(self.btn_about)
+        root.addWidget(self.btn_about, 0, Qt.AlignmentFlag.AlignVCenter)
 
     def set_page(self, title: str, description: str = "") -> None:
         self.title_lbl.setText(title)
@@ -81,5 +89,6 @@ class TopBar(QFrame):
         self.worker_badge.set_status(worker_text, worker_tone)
         self.sys_chip.setText(f"System {system_id}" if system_id else "SYSTEM_ID unset")
         self.lock_btn.setText(lock_label)
-        self.lock_btn.setIcon(get_icon("unlock" if is_unlocked else "lock", TEXT_SECONDARY, 14))
+        self.lock_btn.setIcon(get_icon("unlock" if is_unlocked else "lock", TEXT_SECONDARY, 14, pad_right=4))
+        self.lock_btn.setIconSize(QSize(18, 14))
         self.notif_btn.setText(str(notification_count))

@@ -233,46 +233,46 @@ class EnvTab(QWidget):
         self._saving_in_progress = False
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
+        root.setContentsMargins(20, 16, 20, 18)
         root.setSpacing(12)
 
-        # Header action bar
-        top = QHBoxLayout()
-        title_box = QVBoxLayout()
-        title_box.setSpacing(2)
-        title_box.addWidget(QLabel("Environment Configuration (.env)", objectName="section_title"))
-        self.subtitle = QLabel("", objectName="muted")
-        title_box.addWidget(self.subtitle)
-        top.addLayout(title_box, 1)
+        # Unified Header & Search Card
+        bar_card = QFrame(objectName="card")
+        bar_l = QVBoxLayout(bar_card)
+        bar_l.setContentsMargins(16, 12, 16, 12)
+        bar_l.setSpacing(10)
 
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        self.search_input = SearchField("Search settings by name or description...")
+        self.search_input.setMinimumWidth(280)
+        self.chk_show_all = QCheckBox("Show all code defaults")
         self.btn_reload = QPushButton("Reload")
         self.btn_add = QPushButton("Add Variable...")
         self.btn_save = QPushButton("Save Changes", objectName="primary")
-        self.chk_show_all = QCheckBox("Show all code defaults")
+        top.addWidget(self.search_input, 1)
         top.addWidget(self.chk_show_all)
         top.addWidget(self.btn_reload)
         top.addWidget(self.btn_add)
         top.addWidget(self.btn_save)
-        root.addLayout(top)
+        bar_l.addLayout(top)
 
+        self.subtitle = QLabel("", objectName="muted")
         self.status_banner = QLabel("", objectName="muted")
         self.status_banner.setWordWrap(True)
-        root.addWidget(self.status_banner)
-
-        filter_row = QHBoxLayout()
-        self.search_input = SearchField("Search settings by name or description...")
-        self.search_input.setMaximumWidth(460)
-        filter_row.addWidget(self.search_input)
-        filter_row.addStretch(1)
-        root.addLayout(filter_row)
+        meta_row = QHBoxLayout()
+        meta_row.addWidget(self.subtitle, 1)
+        meta_row.addWidget(self.status_banner)
+        bar_l.addLayout(meta_row)
+        root.addWidget(bar_card)
 
         # Scrollable form card
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.card = QFrame(objectName="card")
         self.form_layout = QGridLayout(self.card)
-        self.form_layout.setContentsMargins(18, 16, 18, 16)
-        self.form_layout.setHorizontalSpacing(14)
+        self.form_layout.setContentsMargins(22, 18, 22, 18)
+        self.form_layout.setHorizontalSpacing(20)
         self.form_layout.setVerticalSpacing(10)
         self.form_layout.setColumnStretch(0, 0)
         self.form_layout.setColumnStretch(1, 3)
@@ -415,6 +415,7 @@ class EnvTab(QWidget):
                 initial = ""
 
             key_lbl = QLabel(key, objectName="value")
+            key_lbl.setMinimumWidth(220)
             if spec and spec.description:
                 key_lbl.setToolTip(spec.description)
             if not in_env:
