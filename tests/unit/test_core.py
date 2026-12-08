@@ -5,14 +5,16 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 os.environ.setdefault("RETURNED_DIR", tempfile.mkdtemp())  # util.log writes its csv here, not into the project
 sys.path.insert(0, str(ROOT))
 
 from app.core import access, runstatus  # noqa: E402
+from app.core import controller as controller_module  # noqa: E402
 from app.core.controller import Controller, RunState  # noqa: E402
-from app.core.paths import Paths  # noqa: E402
+from app.core.paths import Paths, app_root, worker_command  # noqa: E402
 
 FAKE = [sys.executable, str(ROOT / "tests" / "fake_worker.py")]
 
@@ -162,6 +164,18 @@ class ControllerTests(unittest.TestCase):
     def _running(self):
         self.ctl.start()
         self.assertTrue(wait_for(lambda: self.ctl.state == RunState.RUNNING), "never reached RUNNING")
+
+    def test_development_worker_launches_from_project_root(self):
+        controller = Controller(Paths(self.home))
+        process = mock.Mock(pid=1234)
+        process_info = mock.Mock()
+        process_info.create_time.return_value = time.time()
+        with mock.patch.object(controller_module.subprocess, "Popen", return_value=process) as launch, \
+             mock.patch.object(controller_module.psutil, "Process", return_value=process_info):
+            controller.start()
+
+        self.assertEqual(launch.call_args.args[0], worker_command())
+        self.assertEqual(launch.call_args.kwargs["cwd"], app_root())
 
     def test_start_streams_output_and_snapshot(self):
         self.assertEqual(self.ctl.state, RunState.STOPPED)

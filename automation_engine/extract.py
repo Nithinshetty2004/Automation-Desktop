@@ -7,7 +7,9 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from app.core.paths import Paths, home_dir, is_frozen, processor_command
+from app.core.paths import (
+    Paths, home_dir, is_frozen, processor_command, runtime_working_dir,
+)
 from .util import log
 
 _PATHS = Paths()
@@ -205,7 +207,7 @@ def ensure_extracted(folder):
             )
             result = subprocess.run(
                 cmd,
-                cwd=home, env=env, capture_output=True, text=True,
+                cwd=runtime_working_dir(home), env=env, capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=TIMEOUT_S,
             )
         except subprocess.TimeoutExpired:

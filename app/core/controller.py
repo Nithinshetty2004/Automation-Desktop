@@ -12,7 +12,7 @@ from enum import Enum
 import psutil
 
 from . import runstatus
-from .paths import Paths, worker_command
+from .paths import Paths, runtime_working_dir, worker_command
 
 STOP_FLAG = "stop.flag"
 CONTINUE_FLAG = "continue.flag"
@@ -150,7 +150,7 @@ class Controller:
         with open(log_file, "ab") as out:
             self._popen = subprocess.Popen(
                 self._command or worker_command(),
-                cwd=self.paths.home, env=env,
+                cwd=runtime_working_dir(self.paths.home), env=env,
                 stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **kwargs,
             )
         self._proc = psutil.Process(self._popen.pid)

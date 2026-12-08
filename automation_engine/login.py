@@ -117,6 +117,8 @@ def _segment(path):
             parts = _split_valley(merged[i], counts)
             if not parts:
                 break
+            merged[i:i + 1] = [list(parts[0]), list(parts[1])]
+        if len(merged) > EXPECTED_N:
             merged = _merge_to_n(merged, EXPECTED_N)
 
     crops = []

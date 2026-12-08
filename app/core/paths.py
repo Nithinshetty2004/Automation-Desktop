@@ -108,6 +108,11 @@ def processor_command(*extra_args: str) -> list[str]:
     return [sys.executable, "-m", "app.main", "--processor", *extra_args]
 
 
+def runtime_working_dir(home: Path) -> Path:
+    """Keep module-based development subprocesses rooted where the app package is importable."""
+    return Path(home).resolve() if is_frozen() else app_root()
+
+
 class Paths:
     def __init__(self, home=None):
         self.home = Path(home).resolve() if home else home_dir()
