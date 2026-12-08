@@ -22,20 +22,20 @@ from ..core.safe_restart import RestartPhase, SafeRestartService, SafeRestartSta
 from ..core.update_service import UpdateService, UpdateState, UpdateStatus
 from ..core.version_service import load_version_info
 from .components import NAV_ITEMS, Sidebar, ToastManager, TopBar
-from .deeds_tab import DeedsTab
-from .downloads_tab import DownloadsTab
-from .env_tab import EnvTab
-from .files_tab import FilesTab
-from .logs_tab import LogViewerWidget
 from .theme import STATE_STYLE
 from .theme.tokens import TEXT_SECONDARY
 from .theme.theme_manager import ThemeManager
-from .updates_tab import UpdatesTab
 from .pages.automation_page import AutomationPage
+from .pages.deeds_page import DeedsPage
+from .pages.downloads_page import DownloadsPage
+from .pages.environment_page import EnvironmentPage
+from .pages.files_page import FilesPage
+from .pages.logs_page import LogsPage
 from .pages.overview_page import OverviewPage
 from .pages.security_page import SecurityPage
 from .pages.settings_page import SettingsPage
 from .pages.terminal_page import TerminalPage
+from .pages.updates_page import UpdatesPage
 
 SB = QMessageBox.StandardButton
 
@@ -519,7 +519,7 @@ class MainWindow(QMainWindow):
         self.sidebar.page_selected.connect(self.navigate_page)
         self.sidebar.collapsed_changed.connect(self._on_sidebar_collapsed)
 
-        self.logs_page = LogViewerWidget(self.log_service, on_toast=self.show_toast)
+        self.logs_page = LogsPage(self.log_service, on_toast=self.show_toast)
         self.terminal = TerminalPage(
             self.ctl,
             log_service=self.log_service,
@@ -548,17 +548,17 @@ class MainWindow(QMainWindow):
             on_open_env=lambda: self.navigate_page("env"),
             on_toast=self.show_toast,
         )
-        self.deeds_tab = DeedsTab(self.deeds_service)
-        self.downloads_tab = DownloadsTab(
+        self.deeds_tab = DeedsPage(self.deeds_service)
+        self.downloads_tab = DownloadsPage(
             self.downloads_service, self.access_session, self.ctl, on_toast=self.show_toast
         )
-        self.env_tab = EnvTab(
+        self.env_tab = EnvironmentPage(
             env_service=self.env_service,
             safe_restart=self.safe_restart,
             access_session=self.access_session,
             on_after_apply=self.refresh,
         )
-        self.files_tab = FilesTab(
+        self.files_tab = FilesPage(
             excel_service=self.excel_service,
             safe_restart=self.safe_restart,
             on_after_apply=self.refresh,
@@ -569,7 +569,7 @@ class MainWindow(QMainWindow):
             get_system_id=lambda: self.ctl.paths.system_id,
             on_toast=self.show_toast,
         )
-        self.updates_tab = UpdatesTab(
+        self.updates_tab = UpdatesPage(
             update_service=self.update_service,
             on_request_app_close=self._close_for_update,
             on_status_changed=lambda _st: self.refresh(),
@@ -638,6 +638,8 @@ class MainWindow(QMainWindow):
                 self.preferences = self.preferences_service.save(updated)
             except OSError as exc:
                 QMessageBox.warning(self, APP_NAME, f"Could not save the last page preference: {exc}")
+            else:
+                self.settings_page.set_last_page(item.key)
 
     def _on_sidebar_collapsed(self, collapsed: bool) -> None:
         if not hasattr(self, "settings_page"):

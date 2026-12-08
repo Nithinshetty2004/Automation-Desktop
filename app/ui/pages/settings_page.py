@@ -151,6 +151,10 @@ class SettingsPage(QWidget):
         self._set_controls(UserPreferences())
         self._update_dirty_state()
 
+    def set_last_page(self, page_key: str) -> None:
+        self._saved.last_page = page_key
+        self._update_dirty_state()
+
     def save(self) -> None:
         candidate = self._current_preferences()
         if candidate == self._saved:

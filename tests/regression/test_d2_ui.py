@@ -91,6 +91,7 @@ class D2UiTests(unittest.TestCase):
 
     def test_settings_are_saved_as_user_preferences_and_applied(self):
         settings = self.win.settings_page
+        self.win.navigate_page("settings")
         settings.accent_combo.setCurrentIndex(settings.accent_combo.findData("#4F46E5"))
         settings.sidebar_collapsed.setChecked(True)
         settings.page_size.setCurrentIndex(settings.page_size.findData(100))
@@ -102,6 +103,7 @@ class D2UiTests(unittest.TestCase):
         self.assertTrue(saved.sidebar_collapsed)
         self.assertEqual(saved.default_page_size, 100)
         self.assertEqual(saved.terminal_font_size, 12)
+        self.assertEqual(saved.last_page, "settings")
         self.assertTrue(self.win.sidebar.is_collapsed)
         self.assertEqual(self.win.deeds_tab._page_size, 100)
         self.assertNotIn("accent_color", (self.home / ".env").read_text(encoding="utf-8"))
