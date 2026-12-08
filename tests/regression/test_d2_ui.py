@@ -159,6 +159,8 @@ class D2UiTests(unittest.TestCase):
 
     def test_environment_settings_are_grouped_searchable_and_preserve_hidden_edits(self):
         env = self.win.env_tab
+        self.assertEqual(env.subtitle.text(), "Editing environment settings")
+        self.assertNotIn(str(self.win.env_service.load().path), env.subtitle.text())
         self.assertEqual(env._rows["PORTAL_USERNAME"].group_name, "Portal Credentials")
         self.assertEqual(env._rows["MAX_DEEDS"].group_name, "Processing Limits")
         self.assertEqual(env._rows["GEMINI_API_KEY"].group_name, "AI / Gemini")

@@ -26,6 +26,10 @@ def _version_tuple(ver: str, build_no: str) -> str:
 
 
 def _verify_no_leaked_sources_or_secrets(dist_dir: Path) -> None:
+    qss_path = dist_dir / "app" / "ui" / "theme" / "light.qss"
+    if not qss_path.is_file() or qss_path.stat().st_size == 0:
+        raise RuntimeError(f"Bundled Qt stylesheet is missing or empty: {qss_path}")
+
     forbidden_rel = [
         ".env",
         "keys_PLAINTEXT.txt",

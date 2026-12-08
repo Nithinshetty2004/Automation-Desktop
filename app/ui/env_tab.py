@@ -351,7 +351,7 @@ class EnvTab(QWidget):
         self._doc = self.env_service.load()
         self._schema = self.env_service.schema()
         self._rebuild_form()
-        self.subtitle.setText(f"Editing: {self._doc.path}")
+        self.subtitle.setText("Editing environment settings")
         self.status_banner.setText("")
         self.validate_ui()
         self.sync_access_state()
