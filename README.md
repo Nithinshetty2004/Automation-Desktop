@@ -36,3 +36,4 @@ scripts\build.bat
 
 Production installations install binaries to `%LocalAppData%\Programs\Automation` and store writable user data separately in `%LocalAppData%\Automation\data\`.
 # Automation-Desktop
+# Automation-Desktop
