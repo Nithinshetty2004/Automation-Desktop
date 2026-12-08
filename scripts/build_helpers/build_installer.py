@@ -116,7 +116,7 @@ def build_installer(build_number: str = "1") -> Path:
                 f"SHA-256        : {digest}",
                 f"Nuitka Dist    : {dist_dir}",
                 f"Install Target : %LocalAppData%\\Programs\\Automation",
-                f"User Data Dir  : %LocalAppData%\\Automation\\data",
+                f"Data Storage   : <install folder>\\data (default) or %LocalAppData%\\Automation\\data",
                 "",
             ]
         ),

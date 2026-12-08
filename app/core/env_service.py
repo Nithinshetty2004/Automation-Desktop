@@ -405,7 +405,7 @@ def normalize_for_save(spec: FieldSpec | None, value: str) -> str:
 
 
 _ASSIGN_RE = re.compile(
-    r"^(\s*(?:export[^\S\r\n]+)?(?:'[^']+'|[^=\#\s]+)\s*=\s*)(.*?)(\r\n|\n|\r)?$",
+    r"^([^\S\r\n]*(?:export[^\S\r\n]+)?(?:'[^']+'|[^=\#\s]+)[^\S\r\n]*=[^\S\r\n]*)(.*?)(\r\n|\n|\r)?$",
     re.DOTALL,
 )
 _INLINE_COMMENT_RE = re.compile(r"([^\S\r\n]+#[^\r\n]*)$")

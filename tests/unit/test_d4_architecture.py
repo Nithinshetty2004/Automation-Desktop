@@ -44,7 +44,7 @@ class D4ArchitectureTests(unittest.TestCase):
         self.assertTrue((ROOT / "config" / ".env.example").is_file())
         self.assertTrue((ROOT / "VERSION").is_file())
 
-    def test_frozen_data_dir_is_outside_install_dir_and_seeding_preserves_existing(self):
+    def test_frozen_data_dir_defaults_to_install_folder_and_seeding_preserves_existing(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_local = Path(tmp) / "LocalAppData"
             fake_install = Path(tmp) / "Programs" / "Automation" / "Automation.exe"
@@ -56,8 +56,8 @@ class D4ArchitectureTests(unittest.TestCase):
                  mock.patch.object(core_paths, "is_frozen", return_value=True), \
                  mock.patch.object(sys, "executable", str(fake_install)):
                 home = core_paths.home_dir()
-                self.assertEqual(home, (fake_local / "Automation" / "data").resolve())
-                self.assertNotEqual(home.parent, fake_install.parent)
+                self.assertEqual(home, (fake_install.parent / "data").resolve())
+                self.assertEqual(core_paths.default_updates_dir(home), home / "updates")
                 self.assertEqual(
                     core_paths.worker_command(),
                     [str(fake_install.resolve()), "--worker"],

@@ -11,7 +11,7 @@ from .section_header import SectionHeader
 from .sidebar import NAV_ITEMS, NavItem, Sidebar
 from .stat_card import StatCard
 from .status_badge import StatusBadge
-from .toast import NotificationItem, ToastManager
+from .toast import NotificationCenterDialog, NotificationItem, ToastManager
 from .topbar import TopBar
 
 __all__ = [
@@ -21,6 +21,7 @@ __all__ = [
     "LoadingIndicator",
     "NAV_ITEMS",
     "NavItem",
+    "NotificationCenterDialog",
     "NotificationItem",
     "PageHeader",
     "SB",

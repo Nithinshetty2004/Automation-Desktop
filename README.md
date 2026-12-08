@@ -31,9 +31,9 @@ Windows desktop application controlling the Bihar e-Nibandhan deed-processing au
 
 ## Master Access & Workspace Explorer
 
-The Master Access Key unlocks protected application features and the **Explorer** page. Explorer is rooted at the repository directory in development and the application installation directory in a compiled build. It supports browsing, opening files with their default app, creating, copying, moving, renaming, and sending selected items to the Windows Recycle Bin after confirmation.
+The Master Access Key unlocks protected application features and the **Explorer** page. Explorer is rooted at the repository directory in development and the selected runtime-data directory in a compiled build, so it shows project folders or user data rather than packaged DLLs. It supports browsing, opening files with their default app, creating, copying, moving, renaming, and sending selected items to the Windows Recycle Bin after confirmation.
 
-Explorer access is confined to that application root, rejects symlink/junction paths, and follows the current Windows account's permissions. It does not grant access to arbitrary folders elsewhere on the PC or bypass Windows access controls. The app's separate writable data directory remains available through its existing management pages.
+Explorer access is confined to that configured root, rejects symlink/junction paths, and follows the current Windows account's permissions. It does not grant access to arbitrary folders elsewhere on the PC or bypass Windows access controls.
 
 ## Production Build & Installer
 
@@ -42,7 +42,7 @@ Explorer access is confined to that application root, rejects symlink/junction p
 .\scripts\build.bat
 ```
 
-Production installations install binaries to `%LocalAppData%\Programs\Automation` and store writable user data separately in `%LocalAppData%\Automation\data\`.
+Production installations place binaries in the folder selected by the user. Runtime data is stored in that installation folder's `data\` directory by default, including `.env`, workbooks, downloads, logs, backups, and update staging. In Settings, users can instead select the default `%LocalAppData%\Automation\data\` location; existing data is copied and the original is kept as a backup.
 
 For individual test, build, and installer commands, see [commands.txt](./commands.txt).
 # Automation-Desktop

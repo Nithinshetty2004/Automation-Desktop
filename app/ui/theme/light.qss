@@ -181,6 +181,17 @@ QFrame#toast_card {
     border-radius: 8px;
 }
 
+QFrame#notification_card {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+}
+
+QLabel#notification_read_status {
+    color: #475569;
+    font-weight: 600;
+}
+
 /* Badges */
 QLabel#badge_locked {
     background-color: #F1F5F9;
@@ -298,6 +309,13 @@ QPushButton#small {
     padding: 4px 12px;
     font-size: 8.5pt;
     min-height: 18px;
+}
+
+QPushButton#toast_close {
+    padding: 0;
+    min-height: 0;
+    color: #64748B;
+    font-size: 12pt;
 }
 
 QPushButton#primary {

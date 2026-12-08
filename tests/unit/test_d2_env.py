@@ -166,6 +166,18 @@ class EnvServiceTests(unittest.TestCase):
         with self.assertRaises(AuthorizationError):
             self.svc.save_now(doc2, vals2)
 
+    def test_saving_first_system_id_replaces_empty_unquoted_value(self):
+        self.env_path.write_bytes(b"SYSTEM_ID=\r\n")
+        doc = self.svc.load()
+        values = dict(doc.values)
+        values["SYSTEM_ID"] = "SYS-09"
+        self.assertTrue(self.session.unlock(access.Level.ADMIN, "ADMN-1111-2222-3333"))
+
+        self.svc.save_now(doc, values)
+
+        self.assertEqual(self.svc.load().values["SYSTEM_ID"], "SYS-09")
+        self.assertEqual(self.env_path.read_bytes(), b"SYSTEM_ID=SYS-09\r\n")
+
     def test_backups_retain_latest_10(self):
         for i in range(12):
             doc = self.svc.load()

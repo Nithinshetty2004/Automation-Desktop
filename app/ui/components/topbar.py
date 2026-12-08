@@ -62,7 +62,7 @@ class TopBar(QFrame):
         self.notif_btn.setFixedHeight(28)
         self.notif_btn.setIcon(get_icon("bell", TEXT_SECONDARY, 14, pad_right=4))
         self.notif_btn.setIconSize(QSize(18, 14))
-        self.notif_btn.setToolTip("Recent notifications")
+        self.notif_btn.setToolTip("Open notifications; the number shows unread items")
         self.notif_btn.clicked.connect(self.notifications_clicked.emit)
         root.addWidget(self.notif_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 

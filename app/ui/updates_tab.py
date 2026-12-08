@@ -329,7 +329,7 @@ class UpdatesTab(QWidget):
         worker_running = ctl is not None and ctl.snapshot().state != RunState.STOPPED
         msg = (
             f"Install Automation {st.latest_version}?\n\n"
-            "• User data in %LocalAppData%\\Automation\\data will be preserved.\n"
+            "• User data in the selected data folder will be preserved.\n"
         )
         if worker_running:
             msg += (

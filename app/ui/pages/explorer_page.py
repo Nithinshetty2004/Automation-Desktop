@@ -19,7 +19,7 @@ SB = QMessageBox.StandardButton
 
 
 class ExplorerPage(QWidget):
-    """Master-key-gated file manager for folders inside the application root."""
+    """Master-key-gated file manager for folders inside the configured root."""
 
     def __init__(
         self,
@@ -51,7 +51,7 @@ class ExplorerPage(QWidget):
         path_pill = QFrame(objectName="path_pill")
         path_l = QHBoxLayout(path_pill)
         path_l.setContentsMargins(10, 4, 10, 4)
-        self.lbl_path = QLabel("Application root", objectName="value")
+        self.lbl_path = QLabel("Workspace root", objectName="value")
         self.lbl_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.lbl_path.setWordWrap(False)
         path_l.addWidget(self.lbl_path)
@@ -105,7 +105,7 @@ class ExplorerPage(QWidget):
 
         self.empty_state = EmptyState(
             "Unlock to browse application files",
-            "Enter the Master Access Key to view and manage folders inside the application root.",
+            "Enter the Master Access Key to view and manage folders inside the configured root.",
             "security",
         )
         self.empty_state.hide()
@@ -134,25 +134,25 @@ class ExplorerPage(QWidget):
                 self._current_rel = ""
                 self._entries.clear()
                 self.search_input.clear()
-                self.lbl_path.setText("Application root")
+                self.lbl_path.setText("Workspace root")
                 self.lbl_status.setText("")
                 self.table.setRowCount(0)
                 self.table.hide()
                 self.empty_state.set_message(
                     "Unlock to browse application files",
-                    "Enter the Master Access Key to view and manage folders inside the application root.",
+                    "Enter the Master Access Key to view and manage folders inside the configured root.",
                 )
             self.table.hide()
             self.empty_state.show()
             self._was_master_unlocked = False
             self.lock_badge.setText("Master Locked")
-            self.lock_badge.setToolTip("Unlock with the Master Access Key to browse application folders.")
+            self.lock_badge.setToolTip("Unlock with the Master Access Key to browse folders inside the configured root.")
             self.btn_master.setText("Unlock Master Key...")
         else:
             was_unlocked = self._was_master_unlocked
             self._was_master_unlocked = True
             self.lock_badge.setText("Master Unlocked")
-            self.lock_badge.setToolTip("Master access is active for folders inside the application root.")
+            self.lock_badge.setToolTip("Master access is active for folders inside the configured root.")
             self.btn_master.setText("Lock Master Session")
             if not was_unlocked:
                 self.refresh()
@@ -337,7 +337,7 @@ class ExplorerPage(QWidget):
         path, ok = QInputDialog.getText(
             self,
             f"{APP_NAME} - {title}",
-            "Destination folder, relative to the application root (blank for root):",
+            "Destination folder, relative to the configured root (blank for root):",
             text=self._current_rel,
         )
         return path.strip() if ok else None
@@ -364,7 +364,7 @@ class ExplorerPage(QWidget):
         answer = QMessageBox.question(
             self,
             f"{APP_NAME} - Confirm Move",
-            f"Move {selected[0].name} to the selected application folder?",
+            f"Move {selected[0].name} to the selected root folder?",
             SB.Yes | SB.No,
             SB.No,
         )

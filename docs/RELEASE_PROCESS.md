@@ -52,5 +52,5 @@ GitHub Actions (`.github/workflows/build-release.yml`) automatically runs on `wi
 ## 4. End-User Update & Rollback Behavior
 
 - Target Windows computers require **zero** Python, pip, Git, Nuitka, or build tools.
-- Installers stage into `%LocalAppData%\Automation\updates\`, verify SHA-256 + Windows PE headers (+ Authenticode signature when configured), wait for running automation workers to stop gracefully (never force-killing Chrome or interrupting pending manual submissions), run `Automation-Setup.exe /SILENT /CLOSEAPPLICATIONS /NORESTART`, relaunch the updated app, and preserve everything in `%LocalAppData%\Automation\data\`.
-- A copy of the prior installer is retained in `%LocalAppData%\Automation\updates\previous\` for manual rollback if needed.
+- Installers stage under the selected data root (`<install folder>\data\updates\` by default, or `%LocalAppData%\Automation\data\updates\` when the default data folder is selected), verify SHA-256 + Windows PE headers (+ Authenticode signature when configured), wait for running automation workers to stop gracefully (never force-killing Chrome or interrupting pending manual submissions), run `Automation-Setup.exe /SILENT /CLOSEAPPLICATIONS /NORESTART`, relaunch the updated app, and preserve runtime data in the selected folder.
+- A copy of the prior installer is retained in the selected data root's `updates\previous\` folder for manual rollback if needed.

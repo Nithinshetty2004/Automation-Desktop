@@ -92,9 +92,11 @@ separately before it; build.bat does not run the test suite.
 
 7. Test-install the installer (optional)
 ----------------------------------------
-The installer puts application binaries in the selected install directory,
-but its user-data directory remains
-%LOCALAPPDATA%\Automation\data, even when /DIR points to a temporary folder.
+The installer puts application binaries in the selected install directory.
+The packaged app starts with its data inside that directory: <install folder>\data
+(with update files in <install folder>\data\updates). The Settings page can switch to
+the default %LOCALAPPDATA%\Automation\data location. Switching locations copies
+files and keeps the original as a backup.
 Use a Windows test account or VM for an isolated install. Do not use this
 command if you do not want to install into the current Windows profile.
 
@@ -120,8 +122,11 @@ Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
 $python = ".\DA\Scripts\python.exe"
 & $python app_main.py
 
-Development mode uses the repository's ./data directory. Avoid running it
-against production records when you only intend to test the UI.
+Development mode keeps runtime data in the repository's ./data directory and
+the Master-gated Explorer opens at the repository root. Packaged mode opens
+Explorer at its selected runtime-data directory, not beside the EXE/DLL files.
+Avoid running development mode against production records when you only
+intend to test the UI.
 
 9. GitHub releases and app updates - plain-language guide
 ---------------------------------------------------------

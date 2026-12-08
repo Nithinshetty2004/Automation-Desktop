@@ -36,17 +36,16 @@ def default_user_data_dir() -> Path:
 
 
 def default_updates_dir(home: Path | None = None) -> Path:
-    """Staging directory for downloaded installers, kept outside user data/ and install dir."""
+    """Staging directory for downloaded installers inside the selected data root."""
     explicit = os.getenv("AUTOMATION_UPDATES_DIR", "").strip()
     if explicit:
         return Path(explicit).resolve()
     if os.getenv("AUTOMATION_HOME"):
         base_home = Path(home).resolve() if home else home_dir()
-        return (base_home.parent / "updates").resolve()
+        return (base_home / "updates").resolve()
     if is_frozen():
-        local_app_data = os.getenv("LOCALAPPDATA")
-        base = Path(local_app_data) if local_app_data else (Path.home() / "AppData" / "Local")
-        return (base / APP_NAME / "updates").resolve()
+        base_home = Path(home).resolve() if home else home_dir()
+        return (base_home / "updates").resolve()
     return (app_root() / "build" / "updates").resolve()
 
 
@@ -68,7 +67,9 @@ def home_dir() -> Path:
     if env:
         return Path(env).resolve()
     if is_frozen():
-        return default_user_data_dir()
+        from .data_location import DataLocationService
+
+        return DataLocationService().current_home
     return (app_root() / "data").resolve()
 
 

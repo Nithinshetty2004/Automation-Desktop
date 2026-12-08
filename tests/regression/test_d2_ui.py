@@ -12,13 +12,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from PySide6.QtCore import QTimer  # noqa: E402
-from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLineEdit, QMessageBox, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLineEdit, QMessageBox, QPushButton  # noqa: E402
 
 from app.core import access  # noqa: E402
 from app.core.controller import Controller, RunState  # noqa: E402
 from app.core.excel_service import ExcelKind  # noqa: E402
 from app.core.paths import Paths  # noqa: E402
 from app.core.safe_restart import RestartPhase  # noqa: E402
+from app.ui.components import NotificationCenterDialog  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
 from tests.unit.test_d2_excel import make_thana_xlsx, make_worklist_xlsx  # noqa: E402
 from tests.integration.test_d2_safe_restart import FakeController, SpyChromeManager, wait_for  # noqa: E402
@@ -176,6 +177,39 @@ class D2UiTests(unittest.TestCase):
             env.btn_save.click()
         self.assertEqual(self.win.env_service.load().values["MAX_DEEDS"], "88")
 
+    def test_notification_toast_has_visible_dismiss_button(self):
+        self.win.toast_manager.show_toast(
+            "File Replaced", "Updated successfully.", "success", duration_ms=0
+        )
+        card = self.win.toast_manager._cards[-1]
+        dismiss = card.findChild(QPushButton, "toast_close")
+
+        self.assertIsNotNone(dismiss)
+        self.assertEqual(dismiss.text(), "×")
+        self.assertEqual(dismiss.toolTip(), "Dismiss notification")
+        self.assertGreaterEqual(dismiss.width(), 26)
+
+        dismiss.click()
+        self.assertNotIn(card, self.win.toast_manager._cards)
+
+    def test_notification_center_marks_cards_read_and_updates_unread_count(self):
+        self.win.toast_manager.show_toast(
+            "File Replaced", "Updated successfully.", "success", duration_ms=0
+        )
+        manager = self.win.toast_manager
+        self.assertEqual(manager.unread_count, 1)
+        center = NotificationCenterDialog(manager.history, manager.mark_as_read, self.win)
+        mark_read = center.findChild(QPushButton, "mark_read_button")
+
+        self.assertIsNotNone(mark_read)
+        self.assertTrue(mark_read.isEnabled())
+        mark_read.click()
+
+        self.assertEqual(manager.unread_count, 0)
+        self.assertEqual(self.win.topbar.notif_btn.text(), "0")
+        self.assertFalse(mark_read.isEnabled())
+        center.close()
+
     def test_secret_masking_and_reveal(self):
         pw_row = self.win.env_tab._rows["PORTAL_PASSWORD"]
         self.assertEqual(pw_row.widget.echoMode(), QLineEdit.EchoMode.Password)
@@ -219,6 +253,39 @@ class D2UiTests(unittest.TestCase):
         self.assertFalse(sys_row.widget.isReadOnly())
         sys_row.lock_btn.click()
         self.assertTrue(sys_row.widget.isReadOnly())
+
+    def test_confirm_save_first_system_id_persists_and_allows_start(self):
+        env_path = self.win.env_service.env_path
+        env_path.write_text(
+            env_path.read_text(encoding="utf-8").replace("SYSTEM_ID=SYS-01\n", "SYSTEM_ID=\n"),
+            encoding="utf-8",
+        )
+        self.win.env_tab.reload()
+        self.assertEqual(self.ctl.paths.system_id, "")
+
+        self.assertTrue(self.session.unlock(access.Level.ADMIN, "ADMN-1111-2222-3333"))
+        self.win.env_tab.sync_access_state()
+        self.win.env_tab._rows["SYSTEM_ID"].widget.setText("SYS-01")
+
+        from app.ui.env_tab import EnvPreviewDialog
+        dialog_exec = EnvPreviewDialog.exec
+
+        def confirm_in_dialog(dialog):
+            button = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Save)
+            QTimer.singleShot(0, button.click)
+            return dialog_exec(dialog)
+
+        with mock.patch("app.ui.env_tab.EnvPreviewDialog.exec", new=confirm_in_dialog):
+            self.win.env_tab.btn_save.click()
+
+        self.assertEqual(self.win.env_service.load().values["SYSTEM_ID"], "SYS-01")
+        self.assertEqual(self.ctl.paths.system_id, "SYS-01")
+
+        with mock.patch.object(self.ctl, "start") as start, mock.patch.object(
+            QMessageBox, "question", side_effect=AssertionError("Start should not warn that SYSTEM_ID is unset")
+        ):
+            self.win.dashboard._start()
+        start.assert_called_once_with()
 
     def test_files_tab_displays_metadata_and_rejects_bad_extension(self):
         wl_card = self.win.files_tab.cards[next(iter(self.win.files_tab.cards))]

@@ -16,13 +16,14 @@ from ..core.downloads_service import DownloadsService
 from ..core.env_service import EnvService
 from ..core.excel_service import ExcelService
 from ..core.log_retention import LogRetentionService
-from ..core.paths import APP_NAME, app_root, asset
+from ..core.paths import APP_NAME, app_root, asset, is_frozen
+from ..core.data_location import DataLocationService
 from ..core.preferences import PreferencesService, UserPreferences
 from ..core.safe_restart import RestartPhase, SafeRestartService, SafeRestartStatus
 from ..core.update_service import UpdateService, UpdateState, UpdateStatus
 from ..core.version_service import load_version_info
 from ..core.workspace_files_service import WorkspaceFilesService
-from .components import NAV_ITEMS, Sidebar, ToastManager, TopBar
+from .components import NAV_ITEMS, NotificationCenterDialog, Sidebar, ToastManager, TopBar
 from .theme import STATE_STYLE
 from .theme.tokens import TEXT_SECONDARY
 from .theme.theme_manager import ThemeManager
@@ -416,8 +417,9 @@ class MainWindow(QMainWindow):
         self.log_service.migrate_legacy_run_logs(self.ctl.paths.returned_dir)
 
         self.access_session = access_session or AccessSession(LocalBackend(), timeout_s=300)
+        default_workspace_root = self.ctl.paths.home if is_frozen() else app_root()
         self.workspace_files_service = WorkspaceFilesService(
-            root=workspace_root or app_root(),
+            root=workspace_root or default_workspace_root,
             access_session=self.access_session,
             logger=self.logger,
         )
@@ -591,6 +593,10 @@ class MainWindow(QMainWindow):
             self.preferences_service,
             on_preferences_changed=self._apply_preferences,
             app_info=f"{APP_NAME} {ver_info.version} (Build {ver_info.build_number})",
+            data_location_service=DataLocationService(),
+            current_data_home=self.ctl.paths.home,
+            can_change_data_location=lambda: self.ctl.state == RunState.STOPPED,
+            data_location_enabled=is_frozen(),
         )
         self.pages: dict[str, QWidget] = {
             "overview": self.dashboard,
@@ -680,15 +686,15 @@ class MainWindow(QMainWindow):
 
     def _update_notification_count(self) -> None:
         if hasattr(self, "topbar") and hasattr(self, "toast_manager"):
-            self.topbar.notif_btn.setText(str(len(self.toast_manager.history)))
+            self.topbar.notif_btn.setText(str(self.toast_manager.unread_count))
 
     def _show_notifications(self) -> None:
-        items = self.toast_manager.history[:10]
-        if not items:
-            QMessageBox.information(self, APP_NAME, "There are no recent notifications.")
-            return
-        lines = [f"{item.timestamp}  {item.title}: {item.message}" for item in items]
-        QMessageBox.information(self, "Recent Notifications", "\n\n".join(lines))
+        dialog = NotificationCenterDialog(
+            self.toast_manager.history,
+            self.toast_manager.mark_as_read,
+            self,
+        )
+        dialog.exec()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -802,7 +808,7 @@ class MainWindow(QMainWindow):
             snap.system_id,
             lock_label,
             bool(access_info["active"]),
-            len(self.toast_manager.history),
+            self.toast_manager.unread_count,
         )
         ver_info = load_version_info(home=self.ctl.paths.home)
         self.sidebar.update_footer(snap.system_id, worker_label, lock_label, ver_info.version)

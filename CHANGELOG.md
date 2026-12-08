@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Runtime Data & Notifications
+- Packaged builds now keep runtime files and update staging under the selected data folder (`<install folder>\data` by default, or `%LocalAppData%\Automation\data`); switching folders copies files and preserves conflicts/backups without overwriting existing files.
+- The Master-gated Explorer opens at the repository in development and the selected runtime-data folder in packaged builds, avoiding the installed DLL directory.
+- The notification center displays individual cards with read/unread state and a Mark as read action; the top-bar count shows unread notifications.
+
 ## [1.0.0] - 2026-12-08 (Phase 4 / D4 Production Release)
 
 ### Architecture & Packaging
