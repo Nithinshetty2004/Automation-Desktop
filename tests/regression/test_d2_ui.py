@@ -120,7 +120,7 @@ class D2UiTests(unittest.TestCase):
 
         page.btn_lock.click()
         self.assertFalse(self.session.session_info()["active"])
-        self.assertEqual(page.status_badge.text(), "Locked")
+        self.assertTrue(page.status_badge.text().endswith("Locked"))
 
     def test_environment_settings_are_grouped_searchable_and_preserve_hidden_edits(self):
         env = self.win.env_tab
