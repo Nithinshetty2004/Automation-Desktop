@@ -1,0 +1,250 @@
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QDialog, QLineEdit, QMessageBox  # noqa: E402
+
+from app.core import access  # noqa: E402
+from app.core.controller import Controller, RunState  # noqa: E402
+from app.core.excel_service import ExcelKind  # noqa: E402
+from app.core.paths import Paths  # noqa: E402
+from app.core.safe_restart import RestartPhase  # noqa: E402
+from app.ui.main_window import MainWindow  # noqa: E402
+from tests.test_d2_excel import make_thana_xlsx, make_worklist_xlsx  # noqa: E402
+from tests.test_d2_safe_restart import FakeController, SpyChromeManager, wait_for  # noqa: E402
+
+
+def _app():
+    return QApplication.instance() or QApplication([])
+
+
+class D2UiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _app()
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        (self.home / ".env").write_text(
+            "PORTAL_USERNAME='u1'\n"
+            "PORTAL_PASSWORD='secret'\n"
+            'AUTO_SUBMIT="true"\n'
+            'MAX_DEEDS="50"\n'
+            'LIST_ORDER="P,I"\n'
+            'ONLY_VOLUMES="1,2"\n'
+            "ON_VOLUME_FAILURE=stop\n"
+            "SYSTEM_ID=SYS-01\n",
+            encoding="utf-8",
+        )
+        make_worklist_xlsx(self.home / "worklist.xlsx", [[1, "Purnea", 1980, 1, 1, 2, "NEW"]])
+        make_thana_xlsx(self.home / "THANA_NO.xlsx", [["Purnea", "Kasba", "24", "Kasba"]])
+
+        self.now = [0.0]
+        self.access_data = {
+            "admin": access.hash_code("ADMN-1111-2222-3333"),
+            "master": access.hash_code("MAST-AAAA-BBBB-CCCC"),
+            "systems": {"SYS-01": access.hash_code("KEY1-AAAA-BBBB")},
+        }
+        self.session = access.AccessSession(
+            access.LocalBackend(self.access_data),
+            timeout_s=300,
+            clock=lambda: self.now[0],
+        )
+        self.ctl = Controller(Paths(self.home))
+        self.win = MainWindow(ctl=self.ctl, access_session=self.session)
+
+    def tearDown(self):
+        self.win.timer.stop()
+        self.win.files_tab.shutdown()
+        self.win.safe_restart.shutdown()
+        self.win.close()
+        self.app.processEvents()
+        self._tmp.cleanup()
+
+    def test_tabs_and_typed_controls(self):
+        tab_names = [self.win.tabs.tabText(i) for i in range(self.win.tabs.count())]
+        self.assertEqual(tab_names, ["Dashboard", "Terminal", "Deeds", "Downloads", "Env", "Files"])
+
+        rows = self.win.env_tab._rows
+        self.assertIsInstance(rows["AUTO_SUBMIT"].widget, QCheckBox)
+        self.assertIsInstance(rows["MAX_DEEDS"].widget, QLineEdit)
+        self.assertIsInstance(rows["ON_VOLUME_FAILURE"].widget, QComboBox)
+        self.assertIsInstance(rows["ONLY_VOLUMES"].widget, QLineEdit)
+
+    def test_secret_masking_and_reveal(self):
+        pw_row = self.win.env_tab._rows["PORTAL_PASSWORD"]
+        self.assertEqual(pw_row.widget.echoMode(), QLineEdit.EchoMode.Password)
+        self.assertIsNotNone(pw_row.toggle_btn)
+
+        pw_row.toggle_btn.click()
+        self.assertEqual(pw_row.widget.echoMode(), QLineEdit.EchoMode.Normal)
+        self.assertEqual(pw_row.toggle_btn.text(), "Hide")
+
+        pw_row.toggle_btn.click()
+        self.assertEqual(pw_row.widget.echoMode(), QLineEdit.EchoMode.Password)
+        self.assertEqual(pw_row.toggle_btn.text(), "Show")
+
+    def test_inline_validation_error_beside_invalid_field(self):
+        vol_row = self.win.env_tab._rows["ONLY_VOLUMES"]
+        vol_row.widget.setText("1,abc")
+        self.assertIn("digits only", vol_row.error_label.text().lower())
+
+        vol_row.widget.setText("1,2,3")
+        self.assertEqual(vol_row.error_label.text(), "")
+
+    def test_system_id_unlock_lock_and_idle_timeout(self):
+        sys_row = self.win.env_tab._rows["SYSTEM_ID"]
+        self.assertTrue(sys_row.widget.isReadOnly())
+        self.assertEqual(sys_row.lock_badge.text(), "Locked")
+
+        with mock.patch("app.ui.env_tab.QInputDialog.getText", return_value=("ADMN-1111-2222-3333", True)):
+            sys_row.lock_btn.click()
+        self.assertFalse(sys_row.widget.isReadOnly())
+        self.assertEqual(sys_row.lock_badge.text(), "Unlocked")
+
+        # 5-minute inactivity timeout re-locks SYSTEM_ID
+        self.now[0] = 301.0
+        self.win.env_tab.sync_access_state()
+        self.assertTrue(sys_row.widget.isReadOnly())
+        self.assertEqual(sys_row.lock_badge.text(), "Locked")
+
+        # Manual Lock action
+        with mock.patch("app.ui.env_tab.QInputDialog.getText", return_value=("MAST-AAAA-BBBB-CCCC", True)):
+            sys_row.lock_btn.click()
+        self.assertFalse(sys_row.widget.isReadOnly())
+        sys_row.lock_btn.click()
+        self.assertTrue(sys_row.widget.isReadOnly())
+
+    def test_files_tab_displays_metadata_and_rejects_bad_extension(self):
+        wl_card = self.win.files_tab.cards[next(iter(self.win.files_tab.cards))]
+        self.assertEqual(wl_card.fields["filename"].text(), "worklist.xlsx")
+        self.assertEqual(wl_card.fields["rows"].text(), "1")
+
+        bad = self.home / "not_excel.txt"
+        bad.write_text("hi", encoding="utf-8")
+        with mock.patch.object(QMessageBox, "warning") as warn:
+            self.win.files_tab.upload_file("worklist", bad)
+            warn.assert_called_once()
+        self.assertFalse(wl_card.error_lbl.isHidden())
+        self.assertIn(".xlsx", wl_card.error_lbl.text())
+
+    def test_env_save_dialog_and_files_async_upload(self):
+        # Env save workflow while stopped
+        self.win.env_tab._rows["MAX_DEEDS"].widget.setText("88")
+        with mock.patch("app.ui.env_tab.EnvPreviewDialog.exec", return_value=QDialog.DialogCode.Accepted):
+            self.win.env_tab.btn_save.click()
+        self.assertEqual(self.win.env_service.load().values["MAX_DEEDS"], "88")
+
+        # Files async upload workflow (valid worklist)
+        new_wl = make_worklist_xlsx(
+            self.home / "upload_wl.xlsx",
+            [[1, "Purnea", 1980, 1, 1, 2, "NEW"], [2, "Purnea", 1981, 2, 1, 3, "NEW"]],
+        )
+        with mock.patch("app.ui.files_tab.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+            self.win.files_tab.upload_file(ExcelKind.WORKLIST, new_wl)
+            self.assertTrue(
+                wait_for(lambda: (
+                    self.app.processEvents() or True
+                ) and self.win.files_tab.cards[ExcelKind.WORKLIST].fields["rows"].text() == "2")
+            )
+        self.assertEqual(self.win.excel_service.inspect_current(ExcelKind.WORKLIST).row_count, 2)
+
+    def test_on_volume_failure_default_option_and_reset_button(self):
+        row = self.win.env_tab._rows["ON_VOLUME_FAILURE"]
+        combo = row.widget
+        items = [(combo.itemText(i), combo.itemData(i)) for i in range(combo.count())]
+        self.assertEqual(items, [("Default (stop)", ""), ("stop", "stop"), ("continue", "continue")])
+
+        # Choose Default (stop) -> removes ON_VOLUME_FAILURE so code default 'stop' applies
+        combo.setCurrentIndex(0)
+        with mock.patch("app.ui.env_tab.EnvPreviewDialog.exec", return_value=QDialog.DialogCode.Accepted):
+            self.win.env_tab.btn_save.click()
+        self.assertNotIn("ON_VOLUME_FAILURE", self.win.env_service.load().values)
+
+        # Choose 'continue' and save, then reset via Default button
+        row = self.win.env_tab._rows["ON_VOLUME_FAILURE"]
+        row.widget.setCurrentIndex(2)
+        with mock.patch("app.ui.env_tab.EnvPreviewDialog.exec", return_value=QDialog.DialogCode.Accepted):
+            self.win.env_tab.btn_save.click()
+        self.assertEqual(self.win.env_service.load().values["ON_VOLUME_FAILURE"], "continue")
+
+        row = self.win.env_tab._rows["ON_VOLUME_FAILURE"]
+        row.default_btn.click()
+        self.assertEqual(row.current_value(), "")
+
+        # Show all code defaults toggle reveals additional code settings
+        self.assertNotIn("TIMEOUT_MS", self.win.env_tab._rows)
+        self.win.env_tab.chk_show_all.setChecked(True)
+        self.assertIn("TIMEOUT_MS", self.win.env_tab._rows)
+
+    def test_restart_banner_timeout_force_stop_and_rollback(self):
+        fake_ctl = FakeController(Paths(self.home))
+        from app.core.safe_restart import SafeRestartService
+        sr = SafeRestartService(
+            fake_ctl,
+            self.win.env_service,
+            self.win.excel_service,
+            chrome_manager=SpyChromeManager(),
+            logger=self.win.logger,
+            graceful_timeout_s=5.0,
+            startup_monitor_s=60.0,
+            clock=lambda: self.now[0],
+            auto_thread=False,
+        )
+        win2 = MainWindow(ctl=fake_ctl, access_session=self.session, safe_restart=sr)
+        try:
+            fake_ctl.start()
+            doc = win2.env_service.load()
+            sr.apply_env_change(doc, dict(doc.values, MAX_DEEDS="123"))
+            win2.refresh()
+            self.assertFalse(win2.restart_banner.isHidden())
+            self.assertIn("Restart Pending", win2.restart_banner.message_lbl.text())
+
+            # Timeout -> banner offers Continue Waiting & Force Stop
+            self.now[0] = 6.0
+            sr.tick()
+            win2.refresh()
+            self.assertEqual(sr.status().phase, RestartPhase.TIMED_OUT)
+            self.assertFalse(win2.restart_banner.btn_force_stop.isHidden())
+
+            # Force stop requires explicit confirmation
+            with mock.patch("app.ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.No):
+                win2.restart_banner.btn_force_stop.click()
+            self.assertEqual(fake_ctl.force_calls, 0)
+
+            with mock.patch("app.ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes):
+                win2.restart_banner.btn_force_stop.click()
+            self.assertEqual(fake_ctl.force_calls, 1)
+            self.assertEqual(win2.env_service.load().values["MAX_DEEDS"], "123")
+
+            # Startup failure -> rollback confirmation restores original value
+            self.now[0] = 15.0
+            fake_ctl.state = RunState.STOPPED
+            fake_ctl.last_exit_code = 1
+            sr.tick()
+            win2.refresh()
+            self.assertEqual(sr.status().phase, RestartPhase.STARTUP_FAILED)
+
+            with mock.patch("app.ui.main_window.QMessageBox.question", return_value=QMessageBox.StandardButton.Yes), \
+                 mock.patch("app.ui.main_window.QMessageBox.information"):
+                win2.restart_banner.btn_rollback.click()
+            self.assertEqual(win2.env_service.load().values["MAX_DEEDS"], "50")
+        finally:
+            win2.timer.stop()
+            win2.files_tab.shutdown()
+            sr.shutdown()
+            win2.close()
+            self.app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,33 @@
+# Secrets and user runtime data
+.env
+data_process/.env
+keys_PLAINTEXT.txt
+*.bak
+data/
+downloads/
+returned_data/
+chrome_profile/
+crops/
+data_process/crops/
+data_process/output/
+captcha/
+control/
+logs/
+backups/
+worklist.xlsx
+THANA_NO.xlsx
+Excel/
+
+# Python / build / IDE artifacts
+DA/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyd
+build/
+dist/
+release/
+*.build/
+*.dist/
+*.onefile-build/
