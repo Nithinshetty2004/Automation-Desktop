@@ -38,10 +38,12 @@ Explorer access is confined to that application root, rejects symlink/junction p
 ## Production Build & Installer
 
 ```powershell
-# Build Nuitka standalone distribution into dist/Automation.dist and Inno Setup installer into release/
-scripts\build.bat
+# Run scripts\check_imports.py, build dist\Automation, then create the Inno installer in release\
+.\scripts\build.bat
 ```
 
 Production installations install binaries to `%LocalAppData%\Programs\Automation` and store writable user data separately in `%LocalAppData%\Automation\data\`.
+
+For individual test, build, and installer commands, see [commands.txt](./commands.txt).
 # Automation-Desktop
 # Automation-Desktop

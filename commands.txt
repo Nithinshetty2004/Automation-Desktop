@@ -1,0 +1,124 @@
+AUTOMATION DESKTOP - MANUAL TEST AND BUILD COMMANDS
+==================================================
+
+Run these commands from the repository root in Windows PowerShell.
+
+Set the project interpreter when beginning a new PowerShell session:
+
+$python = ".\DA\Scripts\python.exe"
+
+1. Prepare the Python environment (only when DA is not already set up)
+----------------------------------------------------------------------
+py -3.10 -m venv DA
+.\DA\Scripts\python.exe -m pip install --upgrade pip
+.\DA\Scripts\python.exe -m pip install -r requirements.txt
+.\DA\Scripts\python.exe -m pip install -r requirements-app.txt
+.\DA\Scripts\python.exe -m pip install -r requirements-build.txt
+
+The project-tested interpreter is DA\Scripts\python.exe. No activation is
+required; the commands below call it directly.
+
+2. Check imports and run tests
+------------------------------
+$python = ".\DA\Scripts\python.exe"
+$env:QT_QPA_PLATFORM = "offscreen"
+
+& $python scripts\check_imports.py
+if ($LASTEXITCODE -ne 0) { throw "Import check failed" }
+
+& $python -m unittest discover -s tests -p "test_*.py" -v
+if ($LASTEXITCODE -ne 0) { throw "Test suite failed" }
+
+Run just the Environment UI regression tests:
+
+& $python -m unittest discover -s tests\regression -p "test_d2_ui.py" -v
+
+3. Build a fresh standalone EXE after code changes
+---------------------------------------------------
+$env:AUTOMATION_BUILD_NUMBER = "1"
+$version = (Get-Content -Raw VERSION).Trim()
+
+& $python scripts\build_helpers\build_nuitka.py --verify-version $version
+if ($LASTEXITCODE -ne 0) { throw "Nuitka build failed" }
+
+The default build cleans and recreates build\nuitka and dist\Automation.
+To reuse the existing Nuitka build directory for an incremental test build,
+add --no-clean:
+
+& $python scripts\build_helpers\build_nuitka.py --no-clean --verify-version $version
+
+Verify the executable and bundled stylesheet:
+
+Test-Path dist\Automation\Automation.exe
+Test-Path dist\Automation\app\ui\theme\light.qss
+
+Both commands should return True. The build also checks that the QSS is
+non-empty and that loose application Python sources and prohibited files are
+not shipped.
+
+4. Build the Inno Setup installer
+---------------------------------
+$env:AUTOMATION_BUILD_NUMBER = "1"
+& $python scripts\build_helpers\build_installer.py
+if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+
+The installer compiler (ISCC.exe) must be installed. The build helper searches
+the standard Program Files and per-user Inno Setup 6 locations.
+
+Verify the generated files:
+
+Test-Path release\Automation-Setup.exe
+Test-Path release\build-info.txt
+
+5. Generate local release metadata (optional)
+---------------------------------------------
+$version = (Get-Content -Raw VERSION).Trim()
+& $python scripts\build_helpers\generate_release_manifest.py `
+  --version $version `
+  --repo "Nithinshetty2004/Automation-Desktop" `
+  --min-version "1.0.0"
+if ($LASTEXITCODE -ne 0) { throw "Release metadata generation failed" }
+
+This creates release\latest.json, release\SHA256SUMS.txt, and
+release\CHANGELOG.md. Add --mandatory to mark an update as mandatory.
+This only generates local files; it does not publish a GitHub release.
+
+6. Build both EXE and installer
+-------------------------------
+.\scripts\build.bat
+
+This runs the import check, Nuitka build, and Inno Setup build. Run the tests
+separately before it; build.bat does not run the test suite.
+
+7. Test-install the installer (optional)
+----------------------------------------
+The installer puts application binaries in the selected install directory,
+but its user-data directory remains
+%LOCALAPPDATA%\Automation\data, even when /DIR points to a temporary folder.
+Use a Windows test account or VM for an isolated install. Do not use this
+command if you do not want to install into the current Windows profile.
+
+$testInstall = Join-Path $env:TEMP ("Automation-Install-Test-" + [guid]::NewGuid().ToString("N"))
+$install = Start-Process -FilePath ".\release\Automation-Setup.exe" `
+  -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOICONS", "/DIR=`"$testInstall`"") `
+  -Wait -PassThru
+if ($install.ExitCode -ne 0) { throw "Installer returned $($install.ExitCode)" }
+Test-Path (Join-Path $testInstall "Automation.exe")
+Test-Path (Join-Path $testInstall "app\ui\theme\light.qss")
+
+After checking the install, uninstall that test copy:
+
+Start-Process -FilePath (Join-Path $testInstall "unins000.exe") `
+  -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") `
+  -Wait
+
+The installer preserves user data on uninstall.
+
+8. Launch the development app (optional)
+----------------------------------------
+Remove-Item Env:QT_QPA_PLATFORM -ErrorAction SilentlyContinue
+$python = ".\DA\Scripts\python.exe"
+& $python app_main.py
+
+Development mode uses the repository's ./data directory. Avoid running it
+against production records when you only intend to test the UI.
