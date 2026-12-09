@@ -7,6 +7,10 @@
 - The Master-gated Explorer opens at the repository in development and the selected runtime-data folder in packaged builds, avoiding the installed DLL directory.
 - The notification center displays individual cards with read/unread state and a Mark as read action; the top-bar count shows unread notifications.
 
+## [1.0.1] - 2026-12-09
+
+### Fixes
+- Retry rejected page-number ranges by reopening the Index tab before refilling.
 ## [1.0.0] - 2026-12-08 (Phase 4 / D4 Production Release)
 
 ### Architecture & Packaging
@@ -23,3 +27,4 @@
 - D1: Dashboard, Terminal, Controller lifecycle, Graceful Stop, Force Stop, Worker Reattachment, Manual Submission handling.
 - D2: Env Editor, `SYSTEM_ID` Admin/Master lock with 5-minute idle timeout, Excel validation/upload, backups, Safe Restart, Chrome lifecycle handling, Rollback.
 - D3: Deeds tab (`processing_report.csv`), Downloads tab with System/Master Recycle Bin deletion, Centralized JSONL logging + CSV/JSONL export, 96-hour LogRetentionService, 60-minute CropsCleanupService, and `DEED_NO` / `CONTINUE_AFTER_DEED` specific-deed mode.
+
