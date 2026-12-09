@@ -128,6 +128,8 @@ def _fill_index(page, act, values, on_pages_conflict=None):
     fill_date(page, "#registration_date", "#registration_suggestions", values["registration_date"], "Registration Date")
     _select_instrument(page)
     for retry in range(MAX_PAGE_RETRIES + 1):
+        if retry:
+            open_tab(page, "nav-home-tab", "nav-home")
         fill_field(page, "#start_page", values["page_from"], "Page No. From")
         fill_field(page, "#end_page", values["page_to"], "Page No. To")
         act.check("Index fields")
