@@ -177,6 +177,16 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[0], worker_command())
         self.assertEqual(launch.call_args.kwargs["cwd"], app_root())
 
+    def test_missing_worker_executable_reports_launch_paths(self):
+        missing_executable = self.home / "missing-worker.exe"
+        controller = Controller(Paths(self.home), command=[str(missing_executable)])
+        with mock.patch.object(controller_module.subprocess, "Popen", side_effect=FileNotFoundError(2, "missing")):
+            with self.assertRaisesRegex(
+                FileNotFoundError,
+                r"executable=.*missing-worker\.exe \(exists=False\), working directory=.*\(exists=True\)",
+            ):
+                controller.start()
+
     def test_start_streams_output_and_snapshot(self):
         self.assertEqual(self.ctl.state, RunState.STOPPED)
         self._running()

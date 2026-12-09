@@ -8,6 +8,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 
 import psutil
 
@@ -147,12 +148,21 @@ class Controller:
         kwargs = {}
         if sys.platform == "win32":
             kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        command = self._command or worker_command()
+        working_dir = runtime_working_dir(self.paths.home)
         with open(log_file, "ab") as out:
-            self._popen = subprocess.Popen(
-                self._command or worker_command(),
-                cwd=runtime_working_dir(self.paths.home), env=env,
-                stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **kwargs,
-            )
+            try:
+                self._popen = subprocess.Popen(
+                    command, cwd=working_dir, env=env,
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **kwargs,
+                )
+            except FileNotFoundError as exc:
+                executable = Path(command[0])
+                raise FileNotFoundError(
+                    f"Could not start worker: executable={executable} "
+                    f"(exists={executable.is_file()}), working directory={working_dir} "
+                    f"(exists={working_dir.is_dir()}). {exc}"
+                ) from exc
         self._proc = psutil.Process(self._popen.pid)
         self._info = {
             "pid": self._popen.pid, "create_time": self._proc.create_time(), "run_id": run_id,

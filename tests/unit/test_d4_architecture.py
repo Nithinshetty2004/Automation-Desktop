@@ -49,12 +49,16 @@ class D4ArchitectureTests(unittest.TestCase):
             fake_local = Path(tmp) / "LocalAppData"
             fake_install = Path(tmp) / "Programs" / "Automation" / "Automation.exe"
             fake_install.parent.mkdir(parents=True)
+            fake_install.touch()
+            other_executable = fake_install.parent / "python.exe"
+            other_executable.touch()
 
             env = {k: v for k, v in os.environ.items() if k != "AUTOMATION_HOME"}
             env["LOCALAPPDATA"] = str(fake_local)
             with mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.object(core_paths, "is_frozen", return_value=True), \
-                 mock.patch.object(sys, "executable", str(fake_install)):
+                 mock.patch.object(sys, "executable", str(other_executable)), \
+                 mock.patch.object(sys, "argv", [str(fake_install)]):
                 home = core_paths.home_dir()
                 self.assertEqual(home, (fake_install.parent / "data").resolve())
                 self.assertEqual(core_paths.default_updates_dir(home), home / "updates")

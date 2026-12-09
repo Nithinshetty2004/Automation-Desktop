@@ -13,6 +13,10 @@ def is_frozen() -> bool:
 
 def exe_path() -> Path:
     if is_frozen():
+        if sys.argv and sys.argv[0]:
+            candidate = Path(sys.argv[0])
+            if candidate.is_absolute() and candidate.is_file():
+                return candidate.resolve()
         return Path(sys.executable).resolve()
     if sys.argv and sys.argv[0]:
         candidate = Path(sys.argv[0]).resolve()
