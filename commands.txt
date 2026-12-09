@@ -212,3 +212,47 @@ Using a separate release repository requires changing the workflow too.
 Optional: code signing can be configured with the GitHub Actions secrets
 CODESIGN_PFX_BASE64 and CODESIGN_PFX_PASSWORD. Never put certificate data or
 passwords in commands.txt or in the app.
+
+
+Launch new version
+Set-Location 'C:\Users\knnit\Music\Project\auto-desktop'
+
+$version = '1.0.1'
+$tag = "v$version"
+$changelogPath = '.\CHANGELOG.md'
+$changelog = Get-Content -Raw -Encoding UTF8 $changelogPath
+
+if ($changelog -match '(?m)^## \[1\.0\.1\]') {
+    throw 'CHANGELOG.md already has a v1.0.1 section.'
+}
+if ($changelog -notmatch '(?m)^## \[1\.0\.0\]') {
+    throw 'Could not find the expected v1.0.0 changelog section; stop and check CHANGELOG.md.'
+}
+if (git tag --list $tag) {
+    throw "Tag $tag already exists; choose a new version."
+}
+
+$releaseNotes = @"
+## [$version] - 2026-12-09
+
+### Fixes
+- Retry rejected page-number ranges by reopening the Index tab before refilling.
+
+"@
+
+$changelog = $changelog.Replace('## [1.0.0]', $releaseNotes + '## [1.0.0]')
+Set-Content -Path $changelogPath -Value $changelog -Encoding UTF8
+Set-Content -Path '.\VERSION' -Value $version -NoNewline
+
+Get-Content .\VERSION
+Select-String -Path .\CHANGELOG.md -Pattern '^## \[1\.0\.1\]'
+git status --short
+
+git add VERSION CHANGELOG.md automation_engine/fill.py tests/unit/test_fill.py
+git diff --cached --check
+git diff --cached --stat
+git commit -m "Release v1.0.1"
+git push origin HEAD
+
+git tag -a $tag -m "Release $tag"
+git push origin $tag

@@ -28,7 +28,7 @@ class DataLocationServiceTests(unittest.TestCase):
                  mock.patch("app.core.data_location.default_user_data_dir", return_value=legacy):
                 selected_home = service.initialize()
 
-            self.assertEqual(selected_home, install / "data")
+            self.assertEqual(selected_home, (install / "data").resolve())
             self.assertEqual(service.load_mode(), APP_FOLDER_MODE)
             self.assertEqual((selected_home / ".env").read_text(encoding="utf-8"), "SYSTEM_ID=SYS-01\n")
             self.assertEqual((selected_home / "logs" / "app.log").read_text(encoding="utf-8"), "prior log\n")

@@ -99,6 +99,7 @@ class RunnerSpecificDeedTests(unittest.TestCase):
             "ONLY_VOLUMES": "39",
             "LIST_ORDER": "P,I",
             "DEED_NO": "",
+            "MAX_DEEDS": "0",
         })
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)

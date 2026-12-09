@@ -1,11 +1,21 @@
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
 
-from automation_engine.login import EXPECTED_N, _segment
+with mock.patch.dict(
+    os.environ,
+    {
+        "PORTAL_USERNAME": "test-user",
+        "PORTAL_PASSWORD": "test-password",
+        "CHROME_PATH": "test-chrome",
+    },
+):
+    from automation_engine.login import EXPECTED_N, _segment
 
 
 class CaptchaSegmentationTests(unittest.TestCase):
