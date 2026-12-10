@@ -302,3 +302,8 @@ Method 2 (Re-push the same Git tag from PowerShell):
 After either option finishes in GitHub Actions (green check mark), confirm that
 Automation-Setup.exe, latest.json, SHA256SUMS.txt, and CHANGELOG.md appear
 under GitHub -> Releases for that version tag (for example v1.0.1 or v1.0.2).
+
+git tag -d v1.0.1 2>$null
+git push origin --delete v1.0.1 2>$null
+git tag -a v1.0.1 -m "Release v1.0.1"
+git push origin v1.0.1
