@@ -16,6 +16,7 @@ from app.core import access  # noqa: E402
 from app.core.controller import Controller  # noqa: E402
 from app.core.paths import Paths  # noqa: E402
 from app.ui.deeds_tab import DeedLogsDialog  # noqa: E402
+from app.ui.downloads_tab import DeedsZipDialog  # noqa: E402
 from app.ui.main_window import MainWindow  # noqa: E402
 from tests.unit.test_d2_excel import make_thana_xlsx, make_worklist_xlsx  # noqa: E402
 from tests.integration.test_d2_safe_restart import wait_for  # noqa: E402
@@ -182,6 +183,43 @@ class D3UiTests(unittest.TestCase):
         self.win.env_service.remove_key("DEED_NO")
         self.win.refresh()
         self.assertEqual(self.win.env_tab._rows["DEED_NO"].current_value(), "")
+
+    def test_downloads_tab_deeds_zip_dialog_and_async_export(self):
+        import zipfile
+
+        for folder_name, pdf_name in (
+            ("deed_1896_1980_vol1", "1_1896_1980.pdf"),
+            ("deed_2001_1981_vol2", "2_2001_1981.pdf"),
+        ):
+            d = self.home / "downloads" / folder_name
+            d.mkdir(parents=True, exist_ok=True)
+            (d / pdf_name).write_bytes(b"%PDF-1.4")
+
+        dl = self.win.downloads_tab
+        dl.refresh()
+        self.assertTrue(dl.btn_export_zip.isEnabled())
+
+        dlg = DeedsZipDialog(self.win.downloads_service, parent=self.win)
+        try:
+            dlg.rb_deeds.setChecked(True)
+            dlg.edit_deeds.setText("2001")
+            mode, cnt, txt = dlg.selected_options()
+            self.assertEqual((mode, cnt, txt), ("deed_numbers", None, "2001"))
+        finally:
+            dlg.close()
+
+        zip_out = self.home / "exports" / "ui_deeds.zip"
+        dl.start_zip_export_async(zip_out, mode="deed_numbers", deed_numbers="2001")
+        self.assertTrue(wait_for(lambda: (self.app.processEvents() or True) and zip_out.is_file() and not dl._zip_busy))
+        with zipfile.ZipFile(zip_out, "r") as zf:
+            self.assertEqual(zf.namelist(), ["deed_2001_1981_vol2/2_2001_1981.pdf"])
+
+        # Count mode skips previously exported 2001 and gets only 1896
+        zip_out2 = self.home / "exports" / "ui_count.zip"
+        dl.start_zip_export_async(zip_out2, mode="count", count=5)
+        self.assertTrue(wait_for(lambda: (self.app.processEvents() or True) and zip_out2.is_file() and not dl._zip_busy))
+        with zipfile.ZipFile(zip_out2, "r") as zf:
+            self.assertEqual(zf.namelist(), ["deed_1896_1980_vol1/1_1896_1980.pdf"])
 
 
 if __name__ == "__main__":

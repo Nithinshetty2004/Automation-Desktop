@@ -236,12 +236,62 @@ QLineEdit, QComboBox, QDateEdit, QTimeEdit, QSpinBox {
     min-height: 20px;
 }
 
-QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QTimeEdit:focus {
+QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QTimeEdit:focus, QSpinBox:focus {
     border-color: {{ACCENT}};
 }
 
-QLineEdit:hover, QComboBox:hover {
+QLineEdit:hover, QComboBox:hover, QDateEdit:hover, QTimeEdit:hover, QSpinBox:hover {
     border-color: #94A3B8;
+}
+
+QSpinBox, QTimeEdit {
+    padding: 6px 28px 6px 10px;
+}
+
+QSpinBox::up-button, QTimeEdit::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 22px;
+    border-left: 1px solid #CBD5E1;
+    border-bottom: 1px solid #E2E8F0;
+    border-top-right-radius: 6px;
+    background-color: #F8FAFC;
+}
+
+QSpinBox::down-button, QTimeEdit::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 22px;
+    border-left: 1px solid #CBD5E1;
+    border-bottom-right-radius: 6px;
+    background-color: #F8FAFC;
+}
+
+QSpinBox::up-button:hover, QSpinBox::down-button:hover,
+QTimeEdit::up-button:hover, QTimeEdit::down-button:hover {
+    background-color: {{ACCENT_SOFT}};
+}
+
+QSpinBox::up-button:pressed, QSpinBox::down-button:pressed,
+QTimeEdit::up-button:pressed, QTimeEdit::down-button:pressed {
+    background-color: #E2E8F0;
+}
+
+QSpinBox::up-arrow, QTimeEdit::up-arrow {
+    image: url({{ICONS_DIR}}/spin-up.svg);
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::down-arrow, QTimeEdit::down-arrow {
+    image: url({{ICONS_DIR}}/spin-down.svg);
+    width: 10px;
+    height: 10px;
+}
+
+QSpinBox::up-arrow:disabled, QSpinBox::down-arrow:disabled,
+QTimeEdit::up-arrow:disabled, QTimeEdit::down-arrow:disabled {
+    opacity: 0.4;
 }
 
 QLineEdit:read-only {

@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
-    QLabel, QLineEdit, QMessageBox, QTableWidgetItem, QVBoxLayout, QWidget,
+    QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QInputDialog,
+    QLabel, QLineEdit, QMessageBox, QRadioButton, QSpinBox, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ..core.access import AccessSession, Level
 from ..core.controller import Controller, RunState
-from ..core.downloads_service import DownloadEntry, DownloadsService
+from ..core.downloads_service import DownloadEntry, DownloadsService, ZipExportResult
 from ..core.paths import APP_NAME
 from .components import ActionButton, DataTable, EmptyState, SearchField
 
@@ -76,6 +77,191 @@ class DownloadDetailsDialog(QDialog):
         root.addLayout(btn_row)
 
 
+class _ZipExportWorker(QObject):
+    finished = Signal(object, str)
+
+    def __init__(
+        self,
+        service: DownloadsService,
+        dest_zip: Path,
+        mode: str,
+        count: int | None,
+        deed_numbers: str,
+        system_id: str,
+    ):
+        super().__init__()
+        self.service = service
+        self.dest_zip = dest_zip
+        self.mode = mode
+        self.count = count
+        self.deed_numbers = deed_numbers
+        self.system_id = system_id
+
+    def run(self) -> None:
+        try:
+            res = self.service.export_deeds_zip(
+                dest_zip=self.dest_zip,
+                mode=self.mode,
+                count=self.count,
+                deed_numbers=self.deed_numbers,
+                system_id=self.system_id,
+            )
+            self.finished.emit(res, "")
+        except Exception as exc:
+            self.finished.emit(None, str(exc))
+
+
+class DeedsZipDialog(QDialog):
+    """Choose how deed folders in downloads/ should be packaged into a ZIP archive."""
+
+    def __init__(self, downloads_service: DownloadsService, parent=None):
+        super().__init__(parent)
+        self.downloads_service = downloads_service
+        self.setWindowTitle(f"{APP_NAME} - Download Deeds ZIP")
+        self.resize(520, 320)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        card = QFrame(objectName="card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        lay.addWidget(QLabel("Export Deed Folders as ZIP", objectName="section_title"))
+        self.lbl_counts = QLabel("", objectName="muted")
+        self.lbl_counts.setWordWrap(True)
+        lay.addWidget(self.lbl_counts)
+
+        self.rb_all = QRadioButton("Download all deed folders (includes previously downloaded)")
+        self.rb_all.setChecked(True)
+        lay.addWidget(self.rb_all)
+
+        count_row = QHBoxLayout()
+        count_row.setSpacing(8)
+        self.rb_count = QRadioButton("Download number of new deed folders (skips previously downloaded):")
+        self.spin_count = QSpinBox()
+        self.spin_count.setRange(1, 99999)
+        self.spin_count.setValue(5)
+        self.spin_count.setEnabled(False)
+        self.spin_count.setMinimumWidth(96)
+        self.spin_count.setMinimumHeight(32)
+        count_row.addWidget(self.rb_count)
+        count_row.addWidget(self.spin_count)
+        count_row.addStretch(1)
+        lay.addLayout(count_row)
+
+        deeds_row = QHBoxLayout()
+        deeds_row.setSpacing(8)
+        self.rb_deeds = QRadioButton("Download specific deed numbers (comma-separated):")
+        self.edit_deeds = QLineEdit()
+        self.edit_deeds.setPlaceholderText("e.g. 1896, 2001, 2045")
+        self.edit_deeds.setEnabled(False)
+        deeds_row.addWidget(self.rb_deeds)
+        deeds_row.addWidget(self.edit_deeds, 1)
+        lay.addLayout(deeds_row)
+
+        note = QLabel(
+            "Note: 'Number of new deed folders' automatically remembers previously exported deeds so they are "
+            "not downloaded again. 'All' and 'Specific deed numbers' can re-download any deed folder.",
+            objectName="muted",
+        )
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        root.addWidget(card)
+
+        btn_row = QHBoxLayout()
+        self.btn_clear_history = ActionButton("Reset Count History", "secondary", parent=self)
+        btn_row.addWidget(self.btn_clear_history)
+        btn_row.addStretch(1)
+        btn_cancel = ActionButton("Cancel", "secondary", parent=self)
+        self.btn_export = ActionButton("Choose ZIP Location...", "primary", "downloads", parent=self)
+        btn_row.addWidget(btn_cancel)
+        btn_row.addWidget(self.btn_export)
+        root.addLayout(btn_row)
+
+        self.rb_all.toggled.connect(self._sync_inputs)
+        self.rb_count.toggled.connect(self._sync_inputs)
+        self.rb_deeds.toggled.connect(self._sync_inputs)
+        self.btn_clear_history.clicked.connect(self._clear_history)
+        btn_cancel.clicked.connect(self.reject)
+        self.btn_export.clicked.connect(self._on_accept)
+
+        self._refresh_counts()
+
+    def _sync_inputs(self) -> None:
+        self.spin_count.setEnabled(self.rb_count.isChecked())
+        self.edit_deeds.setEnabled(self.rb_deeds.isChecked())
+
+    def _refresh_counts(self) -> None:
+        folders = self.downloads_service.list_deed_folders()
+        new_count = sum(1 for f in folders if not f.already_exported)
+        hist_count = len(self.downloads_service.load_zip_history())
+        self.lbl_counts.setText(
+            f"{len(folders)} deed folder(s) available in downloads/  |  "
+            f"{new_count} not yet downloaded in ZIP exports ({hist_count} tracked in history)"
+        )
+        self.btn_clear_history.setEnabled(hist_count > 0)
+        if new_count > 0:
+            self.spin_count.setValue(min(self.spin_count.value(), new_count))
+
+    def _clear_history(self) -> None:
+        if QMessageBox.question(
+            self,
+            f"{APP_NAME} - Reset ZIP History",
+            "Reset the record of previously downloaded deeds so Count mode starts fresh?",
+            SB.Yes | SB.No,
+            SB.No,
+        ) != SB.Yes:
+            return
+        cleared = self.downloads_service.clear_zip_history()
+        self._refresh_counts()
+        QMessageBox.information(
+            self,
+            f"{APP_NAME} - Reset ZIP History",
+            f"Cleared {cleared} folder(s) from ZIP export history.",
+        )
+
+    def selected_options(self) -> tuple[str, int | None, str]:
+        if self.rb_count.isChecked():
+            return "count", int(self.spin_count.value()), ""
+        if self.rb_deeds.isChecked():
+            return "deed_numbers", None, self.edit_deeds.text().strip()
+        return "all", None, ""
+
+    def _on_accept(self) -> None:
+        mode, count, deeds_text = self.selected_options()
+        try:
+            selected, skipped, missing = self.downloads_service.select_deed_folders(
+                mode=mode,
+                count=count,
+                deed_numbers=deeds_text,
+            )
+        except Exception as exc:
+            QMessageBox.warning(self, f"{APP_NAME} - Download Deeds ZIP", str(exc))
+            return
+        if missing:
+            proceed = QMessageBox.question(
+                self,
+                f"{APP_NAME} - Some Deeds Not Found",
+                f"{len(selected)} deed folder(s) matched.\n"
+                f"Missing deed number(s): {', '.join(missing)}\n\n"
+                "Continue exporting the matched folders?",
+                SB.Yes | SB.No,
+                SB.Yes,
+            )
+            if proceed != SB.Yes:
+                return
+        elif skipped and mode == "count" and count is not None and len(selected) < count:
+            QMessageBox.information(
+                self,
+                f"{APP_NAME} - Remaining New Deeds",
+                f"Only {len(selected)} new (not previously downloaded) deed folder(s) remain; all {len(selected)} will be exported.",
+            )
+        self.accept()
+
+
 class DownloadsTab(QWidget):
     """View-only-by-default Downloads browser with search, details, and System Access Key Recycle Bin deletion."""
 
@@ -95,6 +281,8 @@ class DownloadsTab(QWidget):
         self._current_rel = ""
         self._entries: list[DownloadEntry] = []
         self._unlocked_system_id: str = ""
+        self._zip_busy = False
+        self._threads: list[tuple[QThread, QObject]] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 16, 20, 18)
@@ -128,6 +316,7 @@ class DownloadsTab(QWidget):
         self.btn_open = ActionButton("Open", "primary", parent=self)
         self.btn_explorer = ActionButton("Open Folder", "secondary", "files", parent=self)
         self.btn_details = ActionButton("Details", "secondary", "info", parent=self)
+        self.btn_export_zip = ActionButton("Download Deeds ZIP...", "secondary", "downloads", parent=self)
         self.lock_badge = QLabel("Locked (View-only)", objectName="badge_locked")
         self.lock_badge.setFixedHeight(28)
         self.btn_unlock = ActionButton("Unlock Delete...", "secondary", "lock", parent=self)
@@ -136,6 +325,7 @@ class DownloadsTab(QWidget):
         row2.addWidget(self.btn_open)
         row2.addWidget(self.btn_explorer)
         row2.addWidget(self.btn_details)
+        row2.addWidget(self.btn_export_zip)
         row2.addStretch(1)
         row2.addWidget(self.lock_badge)
         row2.addWidget(self.btn_unlock)
@@ -167,6 +357,7 @@ class DownloadsTab(QWidget):
         self.btn_open.clicked.connect(self._open_selected)
         self.btn_explorer.clicked.connect(self._reveal_selected)
         self.btn_details.clicked.connect(self._show_details)
+        self.btn_export_zip.clicked.connect(self._on_export_zip_clicked)
         self.btn_unlock.clicked.connect(self._on_unlock_clicked)
         self.btn_delete.clicked.connect(self._on_delete_clicked)
         self.search_input.textChanged.connect(self._apply_search)
@@ -221,6 +412,8 @@ class DownloadsTab(QWidget):
         self.btn_up.setEnabled(bool(self._current_rel))
         self.btn_open.setEnabled(len(selected) == 1)
         self.btn_details.setEnabled(len(selected) == 1)
+        has_deed_folders = bool(self.downloads_service.list_deed_folders())
+        self.btn_export_zip.setEnabled((not self._zip_busy) and has_deed_folders)
         master_unlocked = self.access_session.has(Level.MASTER)
         system_unlocked = self.access_session.has(Level.SYSTEM) and bool(self._current_system_id())
         self.btn_delete.setEnabled(has_sel and (master_unlocked or system_unlocked))
@@ -331,6 +524,100 @@ class DownloadsTab(QWidget):
             self.downloads_service.reveal_in_explorer(target)
         except Exception as exc:
             QMessageBox.warning(self, APP_NAME, f"Could not open Explorer: {exc}")
+
+    def _on_export_zip_clicked(self) -> None:
+        if self._zip_busy:
+            return
+        if not self.downloads_service.list_deed_folders():
+            QMessageBox.information(self, f"{APP_NAME} - Download Deeds ZIP", "No deed folders found in downloads/.")
+            return
+        dlg = DeedsZipDialog(self.downloads_service, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        mode, count, deed_numbers = dlg.selected_options()
+        default_name = f"Automation_Deeds_{time.strftime('%Y%m%d_%H%M%S')}.zip"
+        dest_file, _ = QFileDialog.getSaveFileName(
+            self,
+            f"{APP_NAME} - Save Deeds ZIP",
+            str(Path.home() / "Downloads" / default_name),
+            "ZIP Archive (*.zip);;All Files (*)",
+        )
+        if not dest_file:
+            return
+        self.start_zip_export_async(Path(dest_file), mode=mode, count=count, deed_numbers=deed_numbers)
+
+    def start_zip_export_async(
+        self,
+        dest_zip: Path,
+        mode: str = "all",
+        count: int | None = None,
+        deed_numbers: str = "",
+    ) -> None:
+        if self._zip_busy:
+            return
+        self._zip_busy = True
+        self._update_buttons()
+        self.lbl_status.setText("Packaging deed folder(s) into ZIP...")
+        self.lbl_status.setObjectName("muted")
+        self.lbl_status.style().unpolish(self.lbl_status)
+        self.lbl_status.style().polish(self.lbl_status)
+
+        thread = QThread(self)
+        worker = _ZipExportWorker(
+            self.downloads_service,
+            Path(dest_zip),
+            mode=mode,
+            count=count,
+            deed_numbers=deed_numbers,
+            system_id=self._current_system_id(),
+        )
+        worker.moveToThread(thread)
+        self._threads.append((thread, worker))
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_zip_finished, Qt.ConnectionType.QueuedConnection)
+        thread.finished.connect(self._cleanup_finished_threads, Qt.ConnectionType.QueuedConnection)
+        thread.start()
+
+    @Slot(object, str)
+    def _on_zip_finished(self, result: object, error: str) -> None:
+        self._zip_busy = False
+        for t, _w in self._threads:
+            if t.isRunning():
+                t.quit()
+        self._update_buttons()
+        if error or not isinstance(result, ZipExportResult):
+            self.lbl_status.setText(f"ZIP export failed: {error or 'Unknown error'}")
+            self.lbl_status.setObjectName("error")
+            self.lbl_status.style().unpolish(self.lbl_status)
+            self.lbl_status.style().polish(self.lbl_status)
+            QMessageBox.warning(self, f"{APP_NAME} - Download Deeds ZIP", error or "Could not create ZIP archive.")
+            return
+
+        msg = (
+            f"Exported {len(result.exported_folders)} deed folder(s) "
+            f"({result.file_count} file(s), {_fmt_bytes(result.total_bytes)}) to {result.zip_path.name}."
+        )
+        self.lbl_status.setText(msg)
+        self.lbl_status.setObjectName("ok")
+        self.lbl_status.style().unpolish(self.lbl_status)
+        self.lbl_status.style().polish(self.lbl_status)
+        if self.on_toast:
+            self.on_toast("Deeds ZIP Exported", msg, "success")
+
+    @Slot()
+    def _cleanup_finished_threads(self) -> None:
+        for pair in list(self._threads):
+            t, w = pair
+            if not t.isRunning():
+                self._threads.remove(pair)
+                w.deleteLater()
+                t.deleteLater()
+
+    def shutdown(self) -> None:
+        for t, _w in list(self._threads):
+            if t.isRunning():
+                t.quit()
+                t.wait(2000)
 
     def _on_unlock_clicked(self) -> None:
         if self.access_session.has(Level.SYSTEM):

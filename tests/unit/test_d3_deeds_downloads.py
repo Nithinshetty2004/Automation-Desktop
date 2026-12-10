@@ -2,6 +2,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zipfile
 from datetime import date
 from pathlib import Path
 from unittest import mock
@@ -14,6 +15,7 @@ from app.core.applog import AppLogger, LogQuery  # noqa: E402
 from app.core.deeds_service import DeedFilter, DeedsService  # noqa: E402
 from app.core.downloads_service import (  # noqa: E402
     DownloadsAuthError,
+    DownloadsError,
     DownloadsService,
     PathSecurityError,
 )
@@ -201,6 +203,63 @@ class DownloadsServiceTests(unittest.TestCase):
         self.assertEqual(self.trashed, [nested.resolve()])
         audit_logs = self.logger.service.query(LogQuery(search="Downloads delete"))
         self.assertTrue(any("access_level=MASTER" in entry.message for entry in audit_logs))
+
+    def test_deed_zip_export_all_count_no_repeats_and_comma_deed_numbers(self):
+        # Create 3 deed folders with deterministic mtimes
+        specs = [
+            ("deed_101_1977_vol1", "1_101_1977.pdf", 1000.0),
+            ("deed_102_1977_vol1", "1_102_1977.pdf", 2000.0),
+            ("deed_103_1978_vol2", "2_103_1978.pdf", 3000.0),
+        ]
+        for folder_name, pdf_name, mtime in specs:
+            folder = self.downloads / folder_name
+            folder.mkdir(parents=True)
+            pdf = folder / pdf_name
+            pdf.write_bytes(pdf_name.encode("utf-8"))
+            (folder / "meta.json").write_text('{"doct_no": "' + folder_name.split("_")[1] + '"}', encoding="utf-8")
+            os.utime(folder, (mtime, mtime))
+
+        exports_dir = self.home / "exports"
+        # 1. Count mode: download 2 -> gets oldest 2 unexported (101, 102)
+        res1 = self.svc.export_deeds_zip(exports_dir / "batch1.zip", mode="count", count=2)
+        self.assertEqual(res1.exported_folders, ["deed_101_1977_vol1", "deed_102_1977_vol1"])
+        with zipfile.ZipFile(res1.zip_path, "r") as zf:
+            self.assertIn("deed_101_1977_vol1/1_101_1977.pdf", zf.namelist())
+            self.assertIn("deed_102_1977_vol1/1_102_1977.pdf", zf.namelist())
+
+        # 2. Count mode again: previously downloaded (101, 102) must NOT come again -> gets only 103
+        res2 = self.svc.export_deeds_zip(exports_dir / "batch2.zip", mode="count", count=2)
+        self.assertEqual(res2.exported_folders, ["deed_103_1978_vol2"])
+        self.assertEqual(res2.skipped_exported, ["deed_101_1977_vol1", "deed_102_1977_vol1"])
+
+        # 3. Count mode when all deeds were already downloaded -> error without empty zip
+        with self.assertRaises(DownloadsError):
+            self.svc.export_deeds_zip(exports_dir / "batch3.zip", mode="count", count=1)
+        self.assertFalse((exports_dir / "batch3.zip").exists())
+
+        # 4. Specific comma-separated deed numbers CAN re-download previously downloaded deeds
+        res_deeds = self.svc.export_deeds_zip(
+            exports_dir / "specific.zip",
+            mode="deed_numbers",
+            deed_numbers="103, 0101, 9999",
+        )
+        self.assertEqual(res_deeds.exported_folders, ["deed_103_1978_vol2", "deed_101_1977_vol1"])
+        self.assertEqual(res_deeds.missing_deeds, ["9999"])
+        with zipfile.ZipFile(res_deeds.zip_path, "r") as zf:
+            self.assertIn("deed_101_1977_vol1/1_101_1977.pdf", zf.namelist())
+            self.assertIn("deed_103_1978_vol2/2_103_1978.pdf", zf.namelist())
+
+        # 5. All mode CAN re-download all deed folders even after history recorded them
+        res_all = self.svc.export_deeds_zip(exports_dir / "all_deeds.zip", mode="all")
+        self.assertEqual(
+            res_all.exported_folders,
+            ["deed_101_1977_vol1", "deed_102_1977_vol1", "deed_103_1978_vol2"],
+        )
+
+        # 6. Clearing history lets Count mode pick from all folders again
+        self.assertEqual(self.svc.clear_zip_history(), 3)
+        res_reset = self.svc.export_deeds_zip(exports_dir / "after_reset.zip", mode="count", count=1)
+        self.assertEqual(res_reset.exported_folders, ["deed_101_1977_vol1"])
 
 
 if __name__ == "__main__":

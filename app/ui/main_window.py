@@ -443,6 +443,7 @@ class MainWindow(QMainWindow):
         self.downloads_service = DownloadsService(
             downloads_dir=self.ctl.paths.out_dir,
             logger=self.logger,
+            export_history_path=self.ctl.paths.control_dir / "downloads_zip_history.json",
         )
         self.retention_service = retention_service or LogRetentionService(
             logs_dir=self.ctl.paths.logs_dir,
@@ -893,6 +894,7 @@ class MainWindow(QMainWindow):
         self.retention_service.stop()
         self.crops_cleanup.shutdown()
         self.deeds_tab.shutdown()
+        self.downloads_tab.shutdown()
         self.automation_page.shutdown()
         self.terminal.shutdown()
         self.logs_page.shutdown()

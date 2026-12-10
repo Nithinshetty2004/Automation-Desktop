@@ -1,12 +1,16 @@
+import json
 import os
+import re
 import subprocess
 import sys
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .access import AccessSession, Level
 from .applog import AppLogger
+from .deed_lookup import same_deed_no
 from .filesystem import is_reparse_or_symlink as _is_reparse_or_symlink
 
 
@@ -75,6 +79,62 @@ class DeleteResult:
     total_bytes: int = 0
 
 
+_DEED_FOLDER_RE = re.compile(r"^deed_([^_]+)(?:_|$)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class DeedFolderInfo:
+    name: str
+    deed_no: str
+    full_path: Path
+    modified_at: float
+    already_exported: bool = False
+
+
+@dataclass
+class ZipExportResult:
+    zip_path: Path
+    mode: str
+    exported_folders: list[str] = field(default_factory=list)
+    exported_deeds: list[str] = field(default_factory=list)
+    skipped_exported: list[str] = field(default_factory=list)
+    missing_deeds: list[str] = field(default_factory=list)
+    file_count: int = 0
+    total_bytes: int = 0
+
+
+def _extract_deed_no_from_folder(folder: Path) -> str:
+    match = _DEED_FOLDER_RE.match(folder.name)
+    if match:
+        return match.group(1).strip()
+    meta_file = folder / "meta.json"
+    if meta_file.is_file():
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(meta, dict):
+                return str(meta.get("doct_no") or "").strip()
+        except (OSError, ValueError):
+            pass
+    return ""
+
+
+def _parse_deed_numbers_input(raw: list[str] | str | None) -> list[str]:
+    if raw is None:
+        return []
+    parts = raw if isinstance(raw, (list, tuple)) else str(raw).split(",")
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        token = str(part or "").strip()
+        if not token:
+            continue
+        key = str(int(token)) if token.isdigit() else token.casefold()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(token)
+    return cleaned
+
+
 def _default_trash(path_str: str) -> None:
     from send2trash import send2trash
 
@@ -110,12 +170,18 @@ class DownloadsService:
         trash_fn=None,
         open_fn=None,
         reveal_fn=None,
+        export_history_path: Path | None = None,
     ):
         self.downloads_dir = Path(downloads_dir)
         self.logger = logger
         self._trash_fn = trash_fn or _default_trash
         self._open_fn = open_fn or _default_open
         self._reveal_fn = reveal_fn or _default_reveal
+        self.export_history_path = (
+            Path(export_history_path)
+            if export_history_path is not None
+            else (self.downloads_dir.parent / ".downloads_zip_history.json")
+        )
 
     def _root_resolved(self) -> Path:
         return self.downloads_dir.resolve()
@@ -367,3 +433,220 @@ class DownloadsService:
                 except OSError:
                     pass
         return count, total
+
+    def load_zip_history(self) -> set[str]:
+        path = Path(self.export_history_path)
+        if not path.is_file():
+            return set()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        items = data.get("exported_folders") if isinstance(data, dict) else []
+        return {str(name).strip() for name in items if str(name).strip()} if isinstance(items, list) else set()
+
+    def _save_zip_history(self, exported: set[str]) -> None:
+        path = Path(self.export_history_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        payload = {"exported_folders": sorted(exported)}
+        try:
+            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def clear_zip_history(self) -> int:
+        existing = self.load_zip_history()
+        count = len(existing)
+        path = Path(self.export_history_path)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self.logger and count:
+            self.logger.info(
+                f"Cleared ZIP download history ({count} deed folder(s)).",
+                category="system",
+                step="DownloadsZipHistoryClear",
+            )
+        return count
+
+    def list_deed_folders(self) -> list[DeedFolderInfo]:
+        root = self._root_resolved()
+        if not root.is_dir():
+            return []
+        history = self.load_zip_history()
+        folders: list[DeedFolderInfo] = []
+        for child in root.iterdir():
+            if _is_reparse_or_symlink(child) or not child.is_dir():
+                continue
+            if not child.name.lower().startswith("deed_"):
+                continue
+            resolved = self.resolve_safe_path(child.name, allow_root=False)
+            try:
+                mtime = resolved.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            folders.append(
+                DeedFolderInfo(
+                    name=resolved.name,
+                    deed_no=_extract_deed_no_from_folder(resolved),
+                    full_path=resolved,
+                    modified_at=mtime,
+                    already_exported=resolved.name in history,
+                )
+            )
+        folders.sort(key=lambda f: (f.modified_at, f.name.casefold()))
+        return folders
+
+    def select_deed_folders(
+        self,
+        mode: str = "all",
+        count: int | None = None,
+        deed_numbers: list[str] | str | None = None,
+    ) -> tuple[list[DeedFolderInfo], list[str], list[str]]:
+        """Select deed folders to zip cleanly according to mode (`all`, `count`, or `deed_numbers`).
+
+        In `count` mode, folders present in ZIP download history are excluded so previously
+        downloaded deeds are never returned again. `all` and `deed_numbers` include matching
+        folders even if they were downloaded before.
+        """
+        folders = self.list_deed_folders()
+        if not folders:
+            raise DownloadsError("No deed folders found in Downloads.")
+
+        norm_mode = (mode or "all").strip().lower()
+        if norm_mode == "all":
+            return folders, [], []
+
+        if norm_mode == "count":
+            if count is None or int(count) < 1:
+                raise DownloadsError("Enter a number of deeds greater than or equal to 1.")
+            limit = int(count)
+            skipped = [f.name for f in folders if f.already_exported]
+            remaining = [f for f in folders if not f.already_exported]
+            if not remaining:
+                raise DownloadsError(
+                    "All deed folders have already been downloaded in ZIP exports. "
+                    "Use 'All Deeds' or 'Specific Deed Numbers' to re-download, or reset export history."
+                )
+            return remaining[:limit], skipped, []
+
+        if norm_mode == "deed_numbers":
+            requested = _parse_deed_numbers_input(deed_numbers)
+            if not requested:
+                raise DownloadsError("Enter one or more comma-separated deed numbers.")
+            selected: list[DeedFolderInfo] = []
+            seen_names: set[str] = set()
+            missing: list[str] = []
+            for token in requested:
+                matched = [
+                    f for f in folders
+                    if (f.deed_no and same_deed_no(f.deed_no, token)) or f.name.casefold() == token.casefold()
+                ]
+                if not matched:
+                    missing.append(token)
+                    continue
+                for folder in matched:
+                    if folder.name not in seen_names:
+                        seen_names.add(folder.name)
+                        selected.append(folder)
+            if not selected:
+                raise DownloadsError(f"No matching deed folder(s) found for: {', '.join(missing)}")
+            return selected, [], missing
+
+        raise DownloadsError(f"Unsupported ZIP export mode: {mode!r}")
+
+    def export_deeds_zip(
+        self,
+        dest_zip: str | Path,
+        mode: str = "all",
+        count: int | None = None,
+        deed_numbers: list[str] | str | None = None,
+        system_id: str = "",
+    ) -> ZipExportResult:
+        """Package selected deed folders into an atomic .zip file and update ZIP download history."""
+        out = Path(dest_zip)
+        if out.suffix.lower() != ".zip":
+            out = out.with_suffix(".zip")
+        out = out.resolve()
+        if out.exists() and out.is_dir():
+            raise DownloadsError(f"Destination cannot be a directory: {out}")
+
+        selected, skipped, missing = self.select_deed_folders(
+            mode=mode,
+            count=count,
+            deed_numbers=deed_numbers,
+        )
+
+        # Validate every target path & file before creating archive (block symlinks/junctions)
+        entries_to_zip: list[tuple[Path, str]] = []
+        total_bytes = 0
+        for folder in selected:
+            resolved_dir = self.resolve_safe_path(folder.name, allow_root=False)
+            has_files = False
+            for dirpath, _dirnames, filenames in os.walk(resolved_dir, followlinks=False):
+                dp = Path(dirpath)
+                if _is_reparse_or_symlink(dp):
+                    raise PathSecurityError(f"Symlink/junction blocked inside deed folder: {dp.name}")
+                for fn in sorted(filenames):
+                    fp = dp / fn
+                    if _is_reparse_or_symlink(fp):
+                        raise PathSecurityError(f"Symlink blocked inside deed folder: {fp.name}")
+                    has_files = True
+                    arcname = fp.relative_to(resolved_dir.parent).as_posix()
+                    entries_to_zip.append((fp, arcname))
+                    try:
+                        total_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+            if not has_files:
+                entries_to_zip.append((resolved_dir, resolved_dir.name + "/"))
+
+        out.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+        try:
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for src, arcname in entries_to_zip:
+                    if src.is_dir():
+                        zf.writestr(arcname, b"")
+                    else:
+                        zf.write(src, arcname=arcname)
+            os.replace(tmp, out)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+
+        history = self.load_zip_history()
+        history.update(f.name for f in selected)
+        self._save_zip_history(history)
+
+        file_count = sum(1 for src, _ in entries_to_zip if not src.is_dir())
+        result = ZipExportResult(
+            zip_path=out,
+            mode=(mode or "all").strip().lower(),
+            exported_folders=[f.name for f in selected],
+            exported_deeds=[f.deed_no or f.name for f in selected],
+            skipped_exported=skipped,
+            missing_deeds=missing,
+            file_count=file_count,
+            total_bytes=total_bytes,
+        )
+        if self.logger:
+            self.logger.info(
+                f"Exported {len(selected)} deed folder(s) to {out.name} "
+                f"(mode={result.mode}, files={file_count}, bytes={total_bytes})",
+                category="system",
+                system_id=(system_id or "").strip() or None,
+                step="DownloadsZipExport",
+                extra={
+                    "mode": result.mode,
+                    "zip_path": str(out),
+                    "exported_folders": result.exported_folders,
+                    "skipped_previously_exported": len(skipped),
+                    "missing_deeds": missing,
+                },
+            )
+        return result
