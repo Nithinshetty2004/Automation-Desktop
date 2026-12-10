@@ -269,6 +269,23 @@ class UpdateSystemTests(unittest.TestCase):
                     disk_usage_fn=lambda _p: type("U", (), {"free": 1024})(),
                 )
 
+            # Packaged data/updates staging works while raw data/ or data/downloads is rejected
+            with self.assertRaises(DownloadError):
+                download_installer(
+                    manifest_obj["download_url"],
+                    self.home / "downloads",
+                    headers={"Authorization": "Bearer secret-release-token"},
+                    data_dir=self.home,
+                )
+            packaged_dl = download_installer(
+                manifest_obj["download_url"],
+                self.home / "updates",
+                filename="Automation-Setup-9.9.0.exe",
+                headers={"Authorization": "Bearer secret-release-token"},
+                data_dir=self.home,
+            )
+            self.assertTrue(packaged_dl.is_file())
+
     def test_safe_install_worker_handling_post_update_verification_and_data_preservation(self):
         pe_bytes = _make_fake_pe_bytes(8192)
         pe_path = self.updates / "Automation-Setup-9.9.0.exe"

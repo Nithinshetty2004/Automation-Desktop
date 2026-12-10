@@ -49,8 +49,11 @@ def download_installer(
 
     if data_dir is not None:
         resolved_data = Path(data_dir).resolve()
-        if dest_root == resolved_data or dest_root.is_relative_to(resolved_data):
-            raise DownloadError("Update staging directory must not reside inside user data/.")
+        allowed_updates_root = (resolved_data / "updates").resolve()
+        in_data = dest_root == resolved_data or dest_root.is_relative_to(resolved_data)
+        in_allowed_updates = dest_root == allowed_updates_root or dest_root.is_relative_to(allowed_updates_root)
+        if in_data and not in_allowed_updates:
+            raise DownloadError("Update staging directory must not overwrite user data files.")
 
     dest_root.mkdir(parents=True, exist_ok=True)
     target = dest_root / filename

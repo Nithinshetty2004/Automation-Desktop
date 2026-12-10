@@ -93,8 +93,10 @@ def build_installer(build_number: str = "1") -> Path:
         f"/DMyBuildNumber={build_number}",
         str(iss_path),
     ]
-    print("Running Inno Setup:", " ".join(cmd))
+    started_at = time.monotonic()
+    print("Running Inno Setup:", " ".join(cmd), flush=True)
     subprocess.run(cmd, cwd=ROOT, check=True)
+    print(f"Inno Setup finished in {time.monotonic() - started_at:.1f}s", flush=True)
 
     setup_exe = release_dir / "Automation-Setup.exe"
     if not setup_exe.is_file():
@@ -122,8 +124,8 @@ def build_installer(build_number: str = "1") -> Path:
         ),
         encoding="utf-8",
     )
-    print(f"Installer built: {setup_exe}")
-    print(f"Build info written: {info_path}")
+    print(f"Installer built in {time.monotonic() - started_at:.1f}s total: {setup_exe} ({size_bytes / (1024 * 1024):.1f} MB)", flush=True)
+    print(f"Build info written: {info_path}", flush=True)
     return setup_exe
 
 
