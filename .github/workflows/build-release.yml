@@ -24,6 +24,15 @@ on:
         required: false
         type: boolean
         default: true
+      build_jobs:
+        description: "Nuitka C compiler jobs (default 4 for 2 vCPU/8 GB runner; test 8 to benchmark)"
+        required: false
+        default: "4"
+      low_memory:
+        description: "Enable Nuitka --low-memory if the runner experiences memory pressure"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -76,13 +85,39 @@ jobs:
             Write-Host "Skipping Defender exclusion (insufficient permissions): $($_.Exception.Message)"
           }
 
+      - name: Restore Nuitka compilation cache
+        uses: actions/cache@d4323d4df104b026c6a166049fb557cb5d0bedfc # v4.2.0
+        with:
+          path: |
+            build/nuitka_cache
+            ~/AppData/Local/Nuitka/Nuitka/Cache
+          key: nuitka-win-py310-${{ hashFiles('requirements*.txt', 'scripts/build_helpers/build_nuitka.py') }}
+          restore-keys: |
+            nuitka-win-py310-
+
+      - name: Check runner resources
+        shell: pwsh
+        run: |
+          Write-Host "CPU count:"
+          (Get-CimInstance Win32_Processor |
+            Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum
+
+          Write-Host "Available memory:"
+          Get-CimInstance Win32_OperatingSystem |
+            Select-Object TotalVisibleMemorySize, FreePhysicalMemory
+
+          Write-Host "Disk space:"
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, Used, Free
+
       - name: Build Nuitka standalone executable
         env:
           AUTOMATION_BUILD_NUMBER: ${{ github.run_number }}
-          AUTOMATION_BUILD_JOBS: "16"
+          AUTOMATION_BUILD_JOBS: ${{ inputs.build_jobs || '4' }}
+          AUTOMATION_LOW_MEMORY: ${{ inputs.low_memory || 'false' }}
           AUTOMATION_RELEASE_VERSION: ${{ steps.ver.outputs.version }}
           AUTOMATION_RELEASE_REPO: ${{ github.repository }}
           AUTOMATION_REQUIRE_SIGNATURE: "false"
+          NUITKA_CACHE_DIR: ${{ github.workspace }}\build\nuitka_cache
         run: python scripts/build_helpers/build_nuitka.py --verify-version $env:AUTOMATION_RELEASE_VERSION
 
       - name: Ensure Inno Setup 6 is installed

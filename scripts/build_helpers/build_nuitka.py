@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -15,6 +16,67 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.core.version_service import DATA_SCHEMA_VERSION, parse_semver, read_app_version  # noqa: E402
+
+
+# Keep all proprietary code (app, automation_engine, app_main) compiled to native C for
+# source protection while bundling heavy third-party Python trees as embedded bytecode.
+BYTECODE_THIRD_PARTY_PACKAGES: tuple[str, ...] = (
+    "google",
+    "pydantic",
+    "httpx",
+    "httpcore",
+    "anyio",
+    "openpyxl",
+    "et_xmlfile",
+    "pypdf",
+    "pymupdf",
+    "fitz",
+    "PIL",
+    "playwright",
+    "pyee",
+    "sympy",
+    "mpmath",
+    "numpy",
+    "cv2",
+    "onnxruntime",
+    "ddddocr",
+    "urllib3",
+    "certifi",
+    "charset_normalizer",
+    "idna",
+    "packaging",
+    "typing_extensions",
+    "websockets",
+    "psutil",
+    "send2trash",
+    "dotenv",
+)
+
+NOFOLLOW_UNUSED_MODULES: tuple[str, ...] = (
+    "tests",
+    "tools",
+    "scripts",
+    "pytest",
+    "tkinter",
+    "_tkinter",
+    "turtle",
+    "idlelib",
+    "pydoc",
+    "doctest",
+    "numpy.testing",
+    "numpy.f2py",
+    "sympy.testing",
+    "PIL.ImageQt",
+)
+
+
+def _log(msg: str, started_at: float | None = None) -> None:
+    if started_at is None:
+        print(f"[build_nuitka] {msg}", flush=True)
+    else:
+        elapsed = time.monotonic() - started_at
+        mins, secs = divmod(int(elapsed), 60)
+        print(f"[build_nuitka +{mins:02d}:{secs:02d}] {msg}", flush=True)
 
 
 def _version_tuple(ver: str, build_no: str) -> str:
@@ -54,13 +116,131 @@ def _verify_no_leaked_sources_or_secrets(dist_dir: Path) -> None:
 
 
 def default_jobs(explicit_jobs: int | str | None = None) -> int:
-    """Resolve Nuitka parallel compiler worker count cleanly: 8 locally, 16 on GitHub Actions."""
+    """Resolve Nuitka parallel C compiler jobs: 4 on GitHub Actions, 8 locally."""
     raw = str(explicit_jobs or os.getenv("AUTOMATION_BUILD_JOBS") or "").strip()
     if raw.isdigit() and int(raw) >= 1:
         return int(raw)
     if os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true":
-        return max(16, (os.cpu_count() or 4) * 4)
+        return 4
     return 8
+
+
+def build_nuitka_command(
+    *,
+    build_dir: Path,
+    version: str,
+    file_ver: str,
+    job_count: int,
+    update_cfg_out: Path,
+    build_meta: Path,
+    low_memory: bool = False,
+) -> list[str]:
+    icon_ico = ROOT / "resources" / "icons" / "icon.ico"
+    env_example = ROOT / "config" / ".env.example"
+    version_file = ROOT / "VERSION"
+    resources_dir = ROOT / "resources"
+    light_qss = ROOT / "app" / "ui" / "theme" / "light.qss"
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "nuitka",
+        "--standalone",
+        "--assume-yes-for-downloads",
+        "--lto=no",
+        f"--jobs={job_count}",
+        "--progress-bar=none",
+        "--show-progress",
+        "--show-scons",
+        "--show-memory",
+        "--windows-console-mode=disable",
+        f"--windows-icon-from-ico={icon_ico}",
+        "--company-name=Automation",
+        "--product-name=Automation",
+        "--file-description=Automation Desktop Application",
+        f"--file-version={file_ver}",
+        f"--product-version={version}",
+        "--output-filename=Automation.exe",
+        f"--output-dir={build_dir}",
+        "--enable-plugin=pyside6",
+        "--include-package=app",
+        "--include-package=automation_engine",
+        "--include-package-data=ddddocr",
+        "--include-package-data=playwright",
+        "--include-package-data=onnxruntime",
+        "--include-package-data=cv2",
+        "--include-package-data=pymupdf",
+        "--include-package-data=openpyxl",
+        "--include-package-data=google.genai",
+        "--include-distribution-metadata=google-genai",
+        "--include-distribution-metadata=playwright",
+        "--include-distribution-metadata=ddddocr",
+        "--include-distribution-metadata=onnxruntime",
+        "--include-distribution-metadata=openpyxl",
+        "--include-distribution-metadata=pydantic",
+        "--include-distribution-metadata=httpx",
+        *(f"--noinclude-custom-mode={pkg}:bytecode" for pkg in BYTECODE_THIRD_PARTY_PACKAGES),
+        f"--include-data-dir={resources_dir}=resources",
+        f"--include-data-file={light_qss}=app/ui/theme/light.qss",
+        f"--include-data-file={env_example}=config/.env.example",
+        f"--include-data-file={update_cfg_out}=config/update_config.json",
+        f"--include-data-file={version_file}=VERSION",
+        f"--include-data-file={build_meta}=build_meta.json",
+        *(f"--nofollow-import-to={mod}" for mod in NOFOLLOW_UNUSED_MODULES),
+        str(ROOT / "app_main.py"),
+    ]
+    if low_memory:
+        cmd.insert(cmd.index("--lto=no"), "--low-memory")
+    return cmd
+
+
+def _run_nuitka_with_logs(cmd: list[str], env: dict[str, str], started_at: float) -> None:
+    """Run Nuitka while streaming unbuffered line logs and emitting stall heartbeats."""
+    last_output = [time.monotonic()]
+    last_line = [""]
+    proc = subprocess.Popen(
+        cmd,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    stop_heartbeat = threading.Event()
+
+    def _heartbeat() -> None:
+        while not stop_heartbeat.wait(30.0):
+            silent_for = int(time.monotonic() - last_output[0])
+            if silent_for >= 25:
+                tail = f" | last: {last_line[0][:100]}" if last_line[0] else ""
+                _log(f"Heartbeat: Nuitka still active (no new line for {silent_for}s{tail})", started_at)
+
+    hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+    hb_thread.start()
+    try:
+        assert proc.stdout is not None
+        for raw in proc.stdout:
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            last_output[0] = time.monotonic()
+            last_line[0] = line
+            if "Nuitka-Scons: Backend C compiler" in line:
+                _log("PHASE: Starting C compilation (Scons backend)", started_at)
+            elif "Nuitka: Completed Python level compilation" in line:
+                _log("PHASE: Python AST analysis & optimization completed; generating C sources", started_at)
+            elif "Nuitka: Copying files used by" in line or "Copied DLLs" in line:
+                _log("PHASE: Scanning and copying standalone runtime DLLs", started_at)
+            print(line, flush=True)
+        rc = proc.wait()
+        if rc != 0:
+            raise subprocess.CalledProcessError(rc, cmd)
+    finally:
+        stop_heartbeat.set()
+        hb_thread.join(timeout=2.0)
 
 
 def build(
@@ -74,6 +254,7 @@ def build(
     jobs: int | str | None = None,
     low_memory: bool = False,
 ) -> Path:
+    started_at = time.monotonic()
     version = str(parse_semver(read_app_version(ROOT)))
     if expected_version:
         exp_norm = str(parse_semver(expected_version))
@@ -86,6 +267,7 @@ def build(
     build_dir = ROOT / "build" / "nuitka"
     dist_dir = ROOT / "dist" / "Automation"
     if clean:
+        _log(f"Cleaning {build_dir} and {dist_dir}", started_at)
         shutil.rmtree(build_dir, ignore_errors=True)
         shutil.rmtree(dist_dir, ignore_errors=True)
     build_dir.mkdir(parents=True, exist_ok=True)
@@ -128,70 +310,28 @@ def build(
         encoding="utf-8",
     )
 
-    icon_ico = ROOT / "resources" / "icons" / "icon.ico"
-    env_example = ROOT / "config" / ".env.example"
-    version_file = ROOT / "VERSION"
-    resources_dir = ROOT / "resources"
-    light_qss = ROOT / "app" / "ui" / "theme" / "light.qss"
-
     job_count = default_jobs(jobs)
-    cmd = [
-        sys.executable,
-        "-m",
-        "nuitka",
-        "--standalone",
-        "--assume-yes-for-downloads",
-        "--lto=no",
-        f"--jobs={job_count}",
-        "--windows-console-mode=disable",
-        f"--windows-icon-from-ico={icon_ico}",
-        "--company-name=Automation",
-        "--product-name=Automation",
-        "--file-description=Automation Desktop Application",
-        f"--file-version={file_ver}",
-        f"--product-version={version}",
-        "--output-filename=Automation.exe",
-        f"--output-dir={build_dir}",
-        "--enable-plugin=pyside6",
-        "--include-package=app",
-        "--include-package=automation_engine",
-        "--include-package-data=ddddocr",
-        "--include-package-data=playwright",
-        "--include-package-data=onnxruntime",
-        "--include-package-data=cv2",
-        "--include-package-data=pymupdf",
-        "--include-package-data=openpyxl",
-        "--include-package-data=google.genai",
-        "--include-distribution-metadata=google-genai",
-        "--include-distribution-metadata=playwright",
-        "--include-distribution-metadata=ddddocr",
-        "--include-distribution-metadata=onnxruntime",
-        "--include-distribution-metadata=openpyxl",
-        "--include-distribution-metadata=pydantic",
-        "--include-distribution-metadata=httpx",
-        "--noinclude-custom-mode=google.genai.types:bytecode",
-        "--noinclude-custom-mode=pymupdf.mupdf:bytecode",
-        "--noinclude-custom-mode=sympy:bytecode",
-        f"--include-data-dir={resources_dir}=resources",
-        f"--include-data-file={light_qss}=app/ui/theme/light.qss",
-        f"--include-data-file={env_example}=config/.env.example",
-        f"--include-data-file={update_cfg_out}=config/update_config.json",
-        f"--include-data-file={version_file}=VERSION",
-        f"--include-data-file={build_meta}=build_meta.json",
-        "--nofollow-import-to=tests",
-        "--nofollow-import-to=tools",
-        "--nofollow-import-to=scripts",
-        "--nofollow-import-to=pytest",
-        str(ROOT / "app_main.py"),
-    ]
-    if low_memory or os.getenv("AUTOMATION_LOW_MEMORY", "").strip().lower() in ("1", "true", "yes"):
-        cmd.insert(cmd.index("--lto=no"), "--low-memory")
+    use_low_memory = low_memory or os.getenv("AUTOMATION_LOW_MEMORY", "").strip().lower() in ("1", "true", "yes")
+    cmd = build_nuitka_command(
+        build_dir=build_dir,
+        version=version,
+        file_ver=file_ver,
+        job_count=job_count,
+        update_cfg_out=update_cfg_out,
+        build_meta=build_meta,
+        low_memory=use_low_memory,
+    )
 
-    env = {**os.environ, "PYTHONPATH": str(ROOT)}
-    env.setdefault("NUITKA_CACHE_DIR", str(ROOT / "build" / "nuitka_cache"))
-    print(f"Running Nuitka build (jobs={job_count}):")
-    print(" ", " ".join(cmd))
-    subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+    env = {**os.environ, "PYTHONPATH": str(ROOT), "PYTHONUNBUFFERED": "1"}
+    cache_dir = env.setdefault("NUITKA_CACHE_DIR", str(ROOT / "build" / "nuitka_cache"))
+    _log(
+        f"Configuration: version={version}, jobs={job_count}, cpu_count={os.cpu_count()}, "
+        f"low_memory={use_low_memory}, lto=no, bytecode_third_party={len(BYTECODE_THIRD_PARTY_PACKAGES)}, "
+        f"cache_dir={cache_dir}",
+        started_at,
+    )
+    _log("Command: " + " ".join(cmd), started_at)
+    _run_nuitka_with_logs(cmd, env, started_at)
 
     compiled_dist = build_dir / "app_main.dist"
     if not compiled_dist.is_dir():
@@ -202,6 +342,7 @@ def build(
 
     if dist_dir.exists():
         shutil.rmtree(dist_dir)
+    _log(f"Moving compiled output {compiled_dist.name} -> {dist_dir}", started_at)
     shutil.move(str(compiled_dist), str(dist_dir))
 
     exe_path = dist_dir / "Automation.exe"
@@ -211,6 +352,7 @@ def build(
     # Ensure VC++ runtime DLLs are available locally for clean Windows hosts
     sys32 = Path(os.getenv("WINDIR", r"C:\Windows")) / "System32"
     pyside_dir = dist_dir / "PySide6"
+    copied_dlls: list[str] = []
     for dll in ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
         dest_dll = dist_dir / dll
         if not dest_dll.exists():
@@ -218,10 +360,14 @@ def build(
                 cand = src_dir / dll
                 if cand.is_file():
                     shutil.copy2(cand, dest_dll)
+                    copied_dlls.append(dll)
                     break
+    if copied_dlls:
+        _log(f"Copied runtime VC++ DLLs: {', '.join(copied_dlls)}", started_at)
 
     _verify_no_leaked_sources_or_secrets(dist_dir)
-    print(f"Nuitka standalone build ready: {dist_dir}")
+    exe_mb = exe_path.stat().st_size / (1024 * 1024)
+    _log(f"Nuitka standalone build ready: {dist_dir} (Automation.exe = {exe_mb:.1f} MB)", started_at)
     return dist_dir
 
 
