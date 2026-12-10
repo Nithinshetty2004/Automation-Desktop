@@ -320,6 +320,13 @@ class UpdateService:
             interval_s = max(60.0, float(self._config.check_interval_hours) * 3600.0)
             return (self._clock() - self._status.last_check_epoch) >= interval_s
 
+    @staticmethod
+    def _is_http_404(exc: Exception | None) -> bool:
+        if exc is None:
+            return False
+        code = getattr(exc, "code", None)
+        return code == 404 or "404" in str(exc)
+
     def _auth_headers(self) -> dict[str, str]:
         if not self._auth_header_provider:
             return {}
@@ -344,30 +351,18 @@ class UpdateService:
             self._status.state = UpdateState.CHECKING
             self._status.error_message = ""
 
+        manifest: UpdateManifest | None = None
+        manifest_exc: Exception | None = None
         try:
             manifest = self._manifest_fetcher(manifest_url, headers=self._auth_headers())
         except Exception as exc:
-            with self._lock:
-                now = self._clock()
-                self._status.last_check_epoch = now
-                self._status.last_check_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
-                self._status.state = UpdateState.FAILED
-                self._status.error_message = f"Update check failed: {exc}"
-                self._status.last_result = self._status.error_message
-                self._refresh_rollback_catalog_locked()
-                self._save_persisted_state()
-            self._log(
-                "WARNING",
-                f"Update check failed ({sanitize_url_for_log(manifest_url)}): {exc}",
-                step="UpdateCheck",
-            )
-            return self.status()
+            manifest_exc = exc
 
         extra_releases: list[UpdateManifest] = []
         fetcher = self._releases_fetcher
         if fetcher is None and (self._config.repository or "").strip():
             fetcher = fetch_github_releases
-        if fetcher is not None:
+        if fetcher is not None and (manifest is not None or self._is_http_404(manifest_exc)):
             try:
                 extra_releases = fetcher(
                     self._config.repository,
@@ -375,6 +370,33 @@ class UpdateService:
                 ) or []
             except Exception:
                 extra_releases = []
+
+        if manifest is None and extra_releases:
+            manifest = extra_releases[0]
+            manifest_exc = None
+
+        if manifest is None:
+            err_msg = (
+                "No published release manifest (latest.json) found on GitHub yet. "
+                "Publish a release via GitHub Actions first."
+                if self._is_http_404(manifest_exc)
+                else f"Update check failed: {manifest_exc}"
+            )
+            with self._lock:
+                now = self._clock()
+                self._status.last_check_epoch = now
+                self._status.last_check_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
+                self._status.state = UpdateState.FAILED
+                self._status.error_message = err_msg
+                self._status.last_result = err_msg
+                self._refresh_rollback_catalog_locked()
+                self._save_persisted_state()
+            self._log(
+                "WARNING",
+                f"Update check failed ({sanitize_url_for_log(manifest_url)}): {manifest_exc}",
+                step="UpdateCheck",
+            )
+            return self.status()
 
         by_ver: dict[str, UpdateManifest] = {manifest.version: manifest}
         for rel in extra_releases:

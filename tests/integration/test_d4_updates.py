@@ -524,12 +524,18 @@ class UpdateSystemTests(unittest.TestCase):
             self.assertEqual(st_mid.latest_version, "1.5.0")
             self.assertEqual(st_mid.state, UpdateState.UPDATE_AVAILABLE)
 
-            # UI reflects both dropdowns with defaults
+            # UI reflects both dropdowns with defaults and no vertical label clipping
             win = MainWindow(ctl=ctl, update_service=svc)
             try:
+                win.resize(1280, 720)
+                win.show()
+                self.app.processEvents()
                 self.assertEqual(win.updates_tab.cmb_target_version.currentData(), "1.5.0")
                 self.assertEqual(win.updates_tab.cmb_rollback_version.currentData(), "1.0.0")
                 self.assertTrue(win.updates_tab.btn_rollback.isEnabled())
+                self.assertEqual(win.updates_tab.btn_rollback.text(), "Rollback and Restart")
+                for lbl in win.updates_tab.fields.values():
+                    self.assertGreaterEqual(lbl.height(), 18)
             finally:
                 win.timer.stop()
                 win.files_tab.shutdown()

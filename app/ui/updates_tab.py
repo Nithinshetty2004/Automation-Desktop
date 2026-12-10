@@ -3,7 +3,7 @@ from __future__ import annotations
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget,
+    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ..core.controller import RunState
@@ -139,11 +139,21 @@ class UpdatesTab(QWidget):
         self._busy = False
         self._threads: list[tuple[QThread, QObject]] = []
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 16, 16, 16)
-        root.setSpacing(12)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget()
+        root = QVBoxLayout(content)
+        root.setContentsMargins(20, 16, 20, 16)
+        root.setSpacing(14)
+        scroll.setWidget(content)
+        outer.addWidget(scroll, 1)
 
         card = QFrame(objectName="card")
+        card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         card_layout = QVBoxLayout(card)
         card_layout.setContentsMargins(18, 16, 18, 16)
         card_layout.setSpacing(10)
@@ -167,7 +177,7 @@ class UpdatesTab(QWidget):
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(24)
-        grid.setVerticalSpacing(6)
+        grid.setVerticalSpacing(8)
         self.fields: dict[str, QLabel] = {}
         rows = [
             ("installed", "Installed version"),
@@ -183,6 +193,7 @@ class UpdatesTab(QWidget):
             k = QLabel(label_text, objectName="key")
             v = QLabel("-", objectName="value")
             v.setWordWrap(True)
+            v.setMinimumHeight(20)
             v.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             grid.addWidget(k, idx, 0, Qt.AlignmentFlag.AlignTop)
             grid.addWidget(v, idx, 1)
@@ -191,7 +202,8 @@ class UpdatesTab(QWidget):
         sel_row_idx = len(rows)
         grid.addWidget(QLabel("Target update version", objectName="key"), sel_row_idx, 0, Qt.AlignmentFlag.AlignVCenter)
         self.cmb_target_version = QComboBox()
-        self.cmb_target_version.setMinimumWidth(220)
+        self.cmb_target_version.setMinimumWidth(240)
+        self.cmb_target_version.setMinimumHeight(30)
         self.cmb_target_version.setEnabled(False)
         grid.addWidget(self.cmb_target_version, sel_row_idx, 1, Qt.AlignmentFlag.AlignLeft)
         grid.setColumnStretch(1, 1)
@@ -227,10 +239,11 @@ class UpdatesTab(QWidget):
         root.addWidget(card)
 
         rollback_card = QFrame(objectName="card")
+        rollback_card.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         rb_layout = QVBoxLayout(rollback_card)
         rb_layout.setContentsMargins(18, 14, 18, 14)
         rb_layout.setSpacing(8)
-        rb_layout.addWidget(QLabel("Version Rollback & Cleanup", objectName="section_title"))
+        rb_layout.addWidget(QLabel("Version Rollback and Cleanup", objectName="section_title"))
         rb_layout.addWidget(
             QLabel(
                 "Switch back to the previous or an older available release while keeping all data in data/ intact, "
@@ -243,13 +256,14 @@ class UpdatesTab(QWidget):
         rb_controls.addWidget(QLabel("Rollback version:", objectName="key"))
         self.cmb_rollback_version = QComboBox()
         self.cmb_rollback_version.setMinimumWidth(240)
+        self.cmb_rollback_version.setMinimumHeight(30)
         rb_controls.addWidget(self.cmb_rollback_version)
         self.chk_delete_newer = QCheckBox("Delete newer downloaded update files")
         self.chk_delete_newer.setChecked(True)
         rb_controls.addWidget(self.chk_delete_newer)
         rb_controls.addStretch(1)
         self.btn_delete_newer = QPushButton("Delete Newer Updates")
-        self.btn_rollback = QPushButton("Rollback & Restart", objectName="danger")
+        self.btn_rollback = QPushButton("Rollback and Restart", objectName="danger")
         rb_controls.addWidget(self.btn_delete_newer)
         rb_controls.addWidget(self.btn_rollback)
         rb_layout.addLayout(rb_controls)
@@ -265,6 +279,7 @@ class UpdatesTab(QWidget):
         notes_layout.addWidget(QLabel("Release Notes", objectName="section_title"))
         self.notes_view = QPlainTextEdit()
         self.notes_view.setReadOnly(True)
+        self.notes_view.setMinimumHeight(140)
         self.notes_view.setPlaceholderText("Release notes appear here after checking for updates.")
         notes_layout.addWidget(self.notes_view, 1)
         root.addWidget(notes_card, 1)

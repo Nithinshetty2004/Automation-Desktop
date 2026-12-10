@@ -150,15 +150,15 @@ How the pieces connect:
    user data.
 
 This repository is planned to be public while updates are being delivered.
-The app's default URL is:
+The app's default update URL is:
 
 https://github.com/Nithinshetty2004/Automation-Desktop/releases/latest/download/latest.json
 
-Leave the GitHub Actions variable RELEASE_REPO unset to use this repository.
-Because the repository is public, clients can download the manifest and
-installer without a GitHub login. Keep it public while users need to receive
-the update. If you make it private again, app update checks and downloads will
-stop working; the app does not contain a GitHub password or token.
+The GitHub Actions workflow uses the repository it runs in automatically.
+Because the repository is public, clients can download the manifest, list of
+releases, and installers without a GitHub login. Keep it public while users
+need to receive updates or perform online rollbacks; the app does not contain
+a GitHub password or token.
 
 How to prepare a new update:
 
@@ -190,69 +190,115 @@ to this repository's GitHub Releases. Watch the run under the GitHub Actions
 tab; only tell users to update after it succeeds and the release assets are
 visible.
 
-How users receive it:
+How users receive updates and roll back:
 
-- The app checks automatically when update checking is enabled (the current
-  interval is 24 hours), or the user can open Updates and click "Check for
-  Updates".
-- If an update is found, the user can click "Download Update", then
-  "Install Update" or "Restart and Update". The worker is stopped safely,
-  the installer is checked, and user data is preserved.
+- The app checks automatically when update checking is enabled (default interval
+  is 24 hours), or the user can open Updates and click "Check for Updates".
+- The Target update version selector defaults to the newest available release,
+  and users can also choose a specific listed release to install.
+- When ready, the user clicks "Download Update", then "Install Update" or
+  "Restart and Update". The worker is stopped safely, the installer is
+  verified, and user data in data/ is preserved.
+- Users can also roll back to the previous (default) or an older available
+  release under Version Rollback & Cleanup, with the option (checked by default)
+  to delete newer downloaded update installers while keeping all data/ files.
 - Users can also download Automation-Setup.exe from the public GitHub Release
   and run it manually.
 
-A workflow_dispatch run from a branch is only a build/test run; it does not
-publish a GitHub Release. Pushing a version tag is what publishes.
+Both pushing a version tag (`v*`) AND running `workflow_dispatch` manually from
+GitHub Actions (with `publish_release` enabled, checked by default) build,
+test, and publish the GitHub Release assets for the current `VERSION`.
 
-Keep RELEASE_REPO unset for this repository. Setting it to a different
-OWNER/REPO only changes the URLs written into the app and latest.json; the
-current release workflow still publishes to the repository where it runs.
-Using a separate release repository requires changing the workflow too.
-
-Optional: code signing can be configured with the GitHub Actions secrets
-CODESIGN_PFX_BASE64 and CODESIGN_PFX_PASSWORD. Never put certificate data or
-passwords in commands.txt or in the app.
+Optional: Authenticode code signing can be configured with GitHub Actions
+secrets `CODESIGN_PFX_BASE64` and `CODESIGN_PFX_PASSWORD`, plus the repository
+variable `EXPECTED_PUBLISHER`. Never put certificates, keys, or passwords in
+`commands.txt` or in the app.
 
 
-Launch new version
+10. Publish the NEXT version vs re-run the SAME version
+------------------------------------------------------
 Set-Location 'C:\Users\knnit\Music\Project\auto-desktop'
 
-$version = '1.0.1'
-$tag = "v$version"
+--- Option A: Release and publish a NEXT version (example: 1.0.1 -> 1.0.2) ---
+# 1. Run local tests first:
+$python = ".\DA\Scripts\python.exe"
+$env:QT_QPA_PLATFORM = "offscreen"
+& $python scripts\check_imports.py
+if ($LASTEXITCODE -ne 0) { throw "Import check failed" }
+& $python -m unittest discover -s tests -p "test_*.py" -v
+if ($LASTEXITCODE -ne 0) { throw "Test suite failed" }
+
+# 2. Bump VERSION and prepend a section in CHANGELOG.md:
+$prevVersion = (Get-Content -Raw .\VERSION).Trim()
+$nextVersion = '1.0.2'   # <--- change to the new SemVer
+$tag = "v$nextVersion"
+$today = Get-Date -Format 'yyyy-MM-dd'
 $changelogPath = '.\CHANGELOG.md'
 $changelog = Get-Content -Raw -Encoding UTF8 $changelogPath
 
-if ($changelog -match '(?m)^## \[1\.0\.1\]') {
-    throw 'CHANGELOG.md already has a v1.0.1 section.'
-}
-if ($changelog -notmatch '(?m)^## \[1\.0\.0\]') {
-    throw 'Could not find the expected v1.0.0 changelog section; stop and check CHANGELOG.md.'
+if ($changelog -match "(?m)^## \[$([regex]::Escape($nextVersion))\]") {
+    throw "CHANGELOG.md already has a [$nextVersion] section."
 }
 if (git tag --list $tag) {
-    throw "Tag $tag already exists; choose a new version."
+    throw "Tag $tag already exists locally; pick a new version or use Option B."
 }
 
 $releaseNotes = @"
-## [$version] - 2026-12-09
+## [$nextVersion] - $today
 
-### Fixes
-- Retry rejected page-number ranges by reopening the Index tab before refilling.
+### Changes
+- Describe what changed in this release.
 
 "@
-
-$changelog = $changelog.Replace('## [1.0.0]', $releaseNotes + '## [1.0.0]')
+$targetHeading = "## [$prevVersion]"
+if ($changelog.Contains($targetHeading)) {
+    $changelog = $changelog.Replace($targetHeading, $releaseNotes + $targetHeading)
+} else {
+    $changelog = $changelog.TrimEnd() + "`r`n`r`n" + $releaseNotes
+}
 Set-Content -Path $changelogPath -Value $changelog -Encoding UTF8
-Set-Content -Path '.\VERSION' -Value $version -NoNewline
+Set-Content -Path '.\VERSION' -Value $nextVersion -NoNewline
 
+# 3. Review, commit, push, and push the version tag to build & publish on GitHub:
 Get-Content .\VERSION
-Select-String -Path .\CHANGELOG.md -Pattern '^## \[1\.0\.1\]'
 git status --short
-
-git add VERSION CHANGELOG.md automation_engine/fill.py tests/unit/test_fill.py
-git diff --cached --check
+git add VERSION CHANGELOG.md
+# Stage modified files (git add -u) and any new files shown by git status --short:
+git add -u
 git diff --cached --stat
-git commit -m "Release v1.0.1"
+git commit -m "Release v$nextVersion"
 git push origin HEAD
 
 git tag -a $tag -m "Release $tag"
 git push origin $tag
+
+
+--- Option B: Re-run and republish the SAME version (keeps current VERSION) ---
+Use this when you fixed something on main (or want CI to rebuild/republish the
+current VERSION) without bumping VERSION.
+
+Method 1 (Easiest - Manual GitHub Actions run, publishes automatically):
+  1. Commit and push your changes to your branch:
+       git status --short
+       git add -u
+       git commit -m "Fix release build"
+       git push origin HEAD
+  2. Open GitHub -> Actions -> "Build & Publish Windows Release" -> "Run workflow".
+     - Leave "release_version" empty (uses VERSION) or enter the exact VERSION.
+     - Keep "Publish GitHub Release on manual run" checked (default: true).
+     - Click "Run workflow".
+     (Or with GitHub CLI: gh workflow run build-release.yml -f publish_release=true)
+
+Method 2 (Re-push the same Git tag from PowerShell):
+  $version = (Get-Content -Raw .\VERSION).Trim()
+  $tag = "v$version"
+  git status --short
+  git push origin HEAD
+  git tag -d $tag 2>$null
+  git push origin --delete $tag
+  git tag -a $tag -m "Release $tag"
+  git push origin $tag
+
+After either option finishes in GitHub Actions (green check mark), confirm that
+Automation-Setup.exe, latest.json, SHA256SUMS.txt, and CHANGELOG.md appear
+under GitHub -> Releases for that version tag (for example v1.0.1 or v1.0.2).
