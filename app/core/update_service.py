@@ -14,12 +14,15 @@ from .paths import Paths, app_root, exe_path, is_frozen
 from .update_downloader import DownloadCancelledError, DownloadProgress, download_installer
 from .update_installer import (
     PostUpdateOutcome,
+    delete_newer_installers,
     evaluate_post_update_startup,
+    list_local_rollback_installers,
+    list_newer_cached_installers,
     prepare_and_launch_update,
 )
-from .update_manifest import UpdateManifest, fetch_manifest, sanitize_url_for_log
-from .update_verifier import VerificationResult, verify_installer
-from .version_service import is_newer_version, is_version_below, load_version_info
+from .update_manifest import UpdateManifest, fetch_github_releases, fetch_manifest, sanitize_url_for_log
+from .update_verifier import VerificationResult, check_authenticode_signature, is_valid_pe_executable, verify_installer
+from .version_service import compare_versions, is_newer_version, is_version_below, load_version_info, parse_semver
 
 
 class UpdateState(str, Enum):
@@ -82,6 +85,12 @@ class UpdateStatus:
     config_configured: bool = False
     installer_path: Path | None = None
     manifest: UpdateManifest | None = None
+    available_releases: list[UpdateManifest] = field(default_factory=list)
+    upgrade_versions: list[str] = field(default_factory=list)
+    rollback_versions: list[str] = field(default_factory=list)
+    local_rollback_versions: list[str] = field(default_factory=list)
+    selected_version: str = ""
+    selected_rollback_version: str = ""
 
 
 def load_update_config(config_path: Path | None = None) -> UpdateConfig:
@@ -116,6 +125,7 @@ class UpdateService:
         verifier: Callable[..., VerificationResult] | None = None,
         signature_checker: Callable[[Path, str], tuple[bool, str, str]] | None = None,
         auth_header_provider: Callable[[], dict[str, str]] | None = None,
+        releases_fetcher: Callable[..., list[UpdateManifest]] | None = None,
         clock: Callable[[], float] = time.time,
     ):
         self.paths = paths or Paths()
@@ -124,6 +134,7 @@ class UpdateService:
         self.updates_dir = self.paths.updates_dir
         self._config = config if config is not None else load_update_config(self.paths.update_config_path)
         self._manifest_fetcher = manifest_fetcher or fetch_manifest
+        self._releases_fetcher = releases_fetcher
         self._downloader = downloader or download_installer
         self._verifier = verifier or verify_installer
         self._signature_checker = signature_checker
@@ -140,6 +151,7 @@ class UpdateService:
             config_configured=self._config.is_configured,
         )
         self._load_persisted_state()
+        self._refresh_rollback_catalog_locked()
         self.post_update_outcome: PostUpdateOutcome = evaluate_post_update_startup(
             installed,
             self.updates_dir,
@@ -214,7 +226,87 @@ class UpdateService:
 
     def status(self) -> UpdateStatus:
         with self._lock:
-            return UpdateStatus(**self._status.__dict__)
+            snap = dict(self._status.__dict__)
+            snap["available_releases"] = list(self._status.available_releases)
+            snap["upgrade_versions"] = list(self._status.upgrade_versions)
+            snap["rollback_versions"] = list(self._status.rollback_versions)
+            snap["local_rollback_versions"] = list(self._status.local_rollback_versions)
+            return UpdateStatus(**snap)
+
+    def _refresh_rollback_catalog_locked(self) -> None:
+        installed = self._status.installed_version
+        local_pairs = list_local_rollback_installers(self.updates_dir, installed)
+        local_vers = [ver for ver, _ in local_pairs]
+        remote_older = [
+            m.version
+            for m in self._status.available_releases
+            if compare_versions(m.version, installed) < 0
+        ]
+        merged: list[str] = []
+        seen: set[str] = set()
+        for v in [*remote_older, *local_vers]:
+            if v not in seen:
+                seen.add(v)
+                merged.append(v)
+        merged.sort(key=parse_semver, reverse=True)
+        self._status.local_rollback_versions = local_vers
+        self._status.rollback_versions = merged
+        if self._status.selected_rollback_version not in merged:
+            self._status.selected_rollback_version = merged[0] if merged else ""
+
+    def _cached_installer_for(self, version: str) -> Path | None:
+        for directory in (self.updates_dir, self.updates_dir / "previous"):
+            cand = directory / f"Automation-Setup-{version}.exe"
+            if cand.is_file():
+                return cand
+        return None
+
+    def _apply_selected_manifest_locked(self, manifest: UpdateManifest) -> None:
+        installed = self._status.installed_version
+        self._status.manifest = manifest
+        self._status.selected_version = manifest.version
+        self._status.latest_version = manifest.version
+        self._status.release_date = manifest.release_date
+        self._status.release_notes = manifest.release_notes
+        self._status.mandatory = manifest.mandatory
+
+        below_min = is_version_below(installed, manifest.minimum_supported_version)
+        has_newer = is_newer_version(manifest.version, installed)
+        is_older = compare_versions(manifest.version, installed) < 0
+
+        cached = self._cached_installer_for(manifest.version)
+        if cached is not None:
+            ver_res = self._verifier(
+                cached,
+                manifest,
+                expected_publisher=self._config.expected_publisher,
+                require_signature=self._config.require_signature,
+                signature_checker=self._signature_checker,
+            )
+            if ver_res.valid:
+                self._status.installer_path = cached
+                self._status.installer_size_bytes = ver_res.size_bytes
+                self._status.verification_status = ver_res.message
+                self._status.state = UpdateState.READY_TO_INSTALL
+                self._status.last_result = f"Ready to install {manifest.version}"
+                return
+
+        self._status.installer_path = None
+        self._status.installer_size_bytes = 0
+        self._status.download_progress = 0
+        self._status.verification_status = "Not verified yet"
+        if has_newer and (manifest.mandatory or below_min):
+            self._status.state = UpdateState.UPDATE_REQUIRED
+            self._status.last_result = f"Mandatory update available: {manifest.version}"
+        elif has_newer:
+            self._status.state = UpdateState.UPDATE_AVAILABLE
+            self._status.last_result = f"Update available: {manifest.version}"
+        elif is_older:
+            self._status.state = UpdateState.UPDATE_AVAILABLE
+            self._status.last_result = f"Selected version {manifest.version} (older than {installed})"
+        else:
+            self._status.state = UpdateState.UP_TO_DATE
+            self._status.last_result = f"Up to date ({installed})"
 
     def set_auto_check(self, enabled: bool) -> None:
         with self._lock:
@@ -262,6 +354,7 @@ class UpdateService:
                 self._status.state = UpdateState.FAILED
                 self._status.error_message = f"Update check failed: {exc}"
                 self._status.last_result = self._status.error_message
+                self._refresh_rollback_catalog_locked()
                 self._save_persisted_state()
             self._log(
                 "WARNING",
@@ -270,30 +363,38 @@ class UpdateService:
             )
             return self.status()
 
+        extra_releases: list[UpdateManifest] = []
+        fetcher = self._releases_fetcher
+        if fetcher is None and (self._config.repository or "").strip():
+            fetcher = fetch_github_releases
+        if fetcher is not None:
+            try:
+                extra_releases = fetcher(
+                    self._config.repository,
+                    headers=self._auth_headers(),
+                ) or []
+            except Exception:
+                extra_releases = []
+
+        by_ver: dict[str, UpdateManifest] = {manifest.version: manifest}
+        for rel in extra_releases:
+            if isinstance(rel, UpdateManifest) and rel.version not in by_ver:
+                by_ver[rel.version] = rel
+        all_releases = sorted(by_ver.values(), key=lambda m: parse_semver(m.version), reverse=True)
+
         with self._lock:
             now = self._clock()
             self._status.last_check_epoch = now
             self._status.last_check_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
-            self._status.manifest = manifest
-            self._status.latest_version = manifest.version
-            self._status.release_date = manifest.release_date
-            self._status.release_notes = manifest.release_notes
-            self._status.mandatory = manifest.mandatory
-
+            self._status.available_releases = all_releases
             installed = self._status.installed_version
-            below_min = is_version_below(installed, manifest.minimum_supported_version)
-            has_newer = is_newer_version(manifest.version, installed)
+            upgrades = [m.version for m in all_releases if is_newer_version(m.version, installed)]
+            self._status.upgrade_versions = upgrades
 
-            if has_newer and (manifest.mandatory or below_min):
-                self._status.state = UpdateState.UPDATE_REQUIRED
-                self._status.last_result = f"Mandatory update available: {manifest.version}"
-            elif has_newer:
-                self._status.state = UpdateState.UPDATE_AVAILABLE
-                self._status.last_result = f"Update available: {manifest.version}"
-            else:
-                self._status.state = UpdateState.UP_TO_DATE
-                self._status.last_result = f"Up to date ({installed})"
-
+            # Default update selection is ALWAYS newest available release
+            default_rel = all_releases[0] if all_releases else manifest
+            self._apply_selected_manifest_locked(default_rel)
+            self._refresh_rollback_catalog_locked()
             self._status.error_message = ""
             self._save_persisted_state()
 
@@ -301,8 +402,189 @@ class UpdateService:
             "INFO",
             f"Update check result: {self._status.last_result}",
             step="UpdateCheck",
-            target_version=manifest.version,
+            target_version=default_rel.version,
         )
+        return self.status()
+
+    def select_target_version(self, version: str) -> UpdateStatus:
+        """Select a specific release version from the available catalog (defaults to newest on check)."""
+        norm = str(parse_semver(version))
+        with self._lock:
+            match = next((m for m in self._status.available_releases if m.version == norm), None)
+            if match is None:
+                raise ValueError(f"Release version {norm!r} is not in the available releases list.")
+            self._apply_selected_manifest_locked(match)
+            self._status.error_message = ""
+            return self.status()
+
+    def select_rollback_version(self, version: str) -> UpdateStatus:
+        """Select an older version (< installed) for rollback."""
+        norm = str(parse_semver(version))
+        with self._lock:
+            self._refresh_rollback_catalog_locked()
+            if norm not in self._status.rollback_versions:
+                raise ValueError(f"Rollback version {norm!r} is not available.")
+            self._status.selected_rollback_version = norm
+            return self.status()
+
+    def newer_cached_installers(self, keep_version: str = "") -> list[Path]:
+        with self._lock:
+            ref = keep_version or self._status.installed_version
+        return list_newer_cached_installers(self.updates_dir, ref)
+
+    def delete_downloaded_updates(self, keep_version: str = "") -> list[Path]:
+        """Delete downloaded update installers strictly newer than `keep_version` cleanly."""
+        with self._lock:
+            ref = keep_version or self._status.installed_version
+        deleted = delete_newer_installers(self.updates_dir, ref)
+        with self._lock:
+            cur_path = self._status.installer_path
+            if cur_path is not None and not Path(cur_path).exists():
+                self._status.installer_path = None
+                self._status.installer_size_bytes = 0
+                if self._status.manifest is not None:
+                    self._apply_selected_manifest_locked(self._status.manifest)
+            self._refresh_rollback_catalog_locked()
+            if deleted:
+                self._status.last_result = f"Deleted {len(deleted)} newer downloaded update file(s)."
+                self._save_persisted_state()
+        if deleted:
+            self._log(
+                "INFO",
+                f"Deleted {len(deleted)} newer update file(s): {', '.join(p.name for p in deleted)}",
+                step="UpdateCleanup",
+            )
+        return deleted
+
+    def rollback_and_restart(
+        self,
+        target_version: str = "",
+        delete_newer: bool = True,
+        progress_cb: Callable[[DownloadProgress], None] | None = None,
+        wait_timeout_s: float = 60.0,
+        on_request_app_close: Callable[[], None] | None = None,
+        launcher: Callable[[Path], None] | None = None,
+        target_exe: Path | None = None,
+        install_dir: Path | None = None,
+    ) -> UpdateStatus:
+        """Roll back the installed application to a previous/older release and delete newer cached updates."""
+        with self._lock:
+            self._refresh_rollback_catalog_locked()
+            installed = self._status.installed_version
+            chosen_raw = (target_version or self._status.selected_rollback_version or (
+                self._status.rollback_versions[0] if self._status.rollback_versions else ""
+            )).strip()
+            if not chosen_raw:
+                self._status.state = UpdateState.FAILED
+                self._status.error_message = "No previous or older version is available for rollback."
+                return self.status()
+            target_ver = str(parse_semver(chosen_raw))
+            if compare_versions(target_ver, installed) >= 0:
+                self._status.state = UpdateState.FAILED
+                self._status.error_message = (
+                    f"Rollback target {target_ver} must be older than installed version {installed}."
+                )
+                return self.status()
+            self._status.selected_rollback_version = target_ver
+            manifest = next((m for m in self._status.available_releases if m.version == target_ver), None)
+            installer_path = self._cached_installer_for(target_ver)
+            self._status.error_message = ""
+
+        # Verify local cached rollback installer if present; download from manifest if missing/invalid
+        valid_local = False
+        if installer_path is not None:
+            if manifest is not None:
+                vr = self._verifier(
+                    installer_path,
+                    manifest,
+                    expected_publisher=self._config.expected_publisher,
+                    require_signature=self._config.require_signature,
+                    signature_checker=self._signature_checker,
+                )
+                valid_local = vr.valid
+            else:
+                valid_local = is_valid_pe_executable(installer_path)
+                if valid_local and self._config.require_signature:
+                    checker = self._signature_checker or check_authenticode_signature
+                    sig_ok, _, _ = checker(installer_path, self._config.expected_publisher)
+                    valid_local = sig_ok
+
+        if not valid_local:
+            if manifest is None:
+                with self._lock:
+                    self._status.state = UpdateState.FAILED
+                    self._status.error_message = (
+                        f"No valid cached installer or release manifest available for rollback version {target_ver}."
+                    )
+                    self._status.last_result = self._status.error_message
+                return self.status()
+
+            with self._lock:
+                self._apply_selected_manifest_locked(manifest)
+            dl_st = self.download_and_verify(progress_cb=progress_cb)
+            if dl_st.state != UpdateState.READY_TO_INSTALL or not dl_st.installer_path:
+                return dl_st
+            installer_path = dl_st.installer_path
+
+        if self.ctl is None:
+            with self._lock:
+                self._status.state = UpdateState.FAILED
+                self._status.error_message = "Controller reference missing for safe worker shutdown."
+                return self.status()
+
+        with self._lock:
+            self._status.state = UpdateState.WAITING_FOR_WORKER
+            self._status.error_message = ""
+
+        resolved_exe = Path(target_exe) if target_exe else exe_path()
+        resolved_install = Path(install_dir) if install_dir else (app_root() if is_frozen() else None)
+        res = prepare_and_launch_update(
+            installer_path=installer_path,
+            controller=self.ctl,
+            current_version=installed,
+            target_version=target_ver,
+            updates_dir=self.updates_dir,
+            target_exe=resolved_exe,
+            install_dir=resolved_install,
+            system_id=self._system_id(),
+            wait_timeout_s=wait_timeout_s,
+            launcher=launcher,
+            action="rollback",
+        )
+        if not res.launched:
+            with self._lock:
+                self._status.state = UpdateState.UP_TO_DATE
+                self._status.last_result = res.reason
+                self._status.error_message = res.reason
+                self._save_persisted_state()
+            self._log(
+                "WARNING",
+                f"Rollback to {target_ver} postponed safely: {res.reason}",
+                step="UpdateRollback",
+                target_version=target_ver,
+            )
+            return self.status()
+
+        deleted: list[Path] = []
+        if delete_newer:
+            deleted = delete_newer_installers(self.updates_dir, target_ver)
+
+        with self._lock:
+            self._refresh_rollback_catalog_locked()
+            self._status.state = UpdateState.RESTARTING
+            extra_msg = f" (deleted {len(deleted)} newer update file(s))" if deleted else ""
+            self._status.last_result = f"Rolling back to {target_ver}{extra_msg} and restarting..."
+            self._save_persisted_state()
+
+        self._log(
+            "INFO",
+            f"Launching rollback to {target_ver} cleanly; deleted_newer={len(deleted)} "
+            f"({', '.join(p.name for p in deleted) or 'none'}).",
+            step="UpdateRollback",
+            target_version=target_ver,
+        )
+        if on_request_app_close:
+            on_request_app_close()
         return self.status()
 
     def cancel_download(self) -> None:

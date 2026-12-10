@@ -7,10 +7,15 @@ import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from typing import Callable
 
 from .controller import RunState
-from .version_service import compare_versions
+from .update_verifier import is_valid_pe_executable
+from .version_service import compare_versions, parse_semver
+
+
+_INSTALLER_VER_RE = re.compile(r"^Automation-Setup-(.+)\.exe(?:\.part)?$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -110,17 +115,91 @@ def preserve_previous_installer(updates_dir: Path, installer_path: Path) -> Path
     return backup_path
 
 
+def list_local_rollback_installers(updates_dir: Path, installed_version: str) -> list[tuple[str, Path]]:
+    """Return locally cached older installers (< installed_version), newest older version first."""
+    root = Path(updates_dir)
+    by_ver: dict[str, Path] = {}
+    for directory in (root, root / "previous"):
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            if not entry.is_file() or entry.name.lower().endswith(".part"):
+                continue
+            m = _INSTALLER_VER_RE.match(entry.name)
+            if not m:
+                continue
+            try:
+                ver = str(parse_semver(m.group(1)))
+                if compare_versions(ver, installed_version) >= 0:
+                    continue
+            except ValueError:
+                continue
+            if not is_valid_pe_executable(entry):
+                continue
+            by_ver.setdefault(ver, entry)
+    return sorted(by_ver.items(), key=lambda item: parse_semver(item[0]), reverse=True)
+
+
+def list_newer_cached_installers(updates_dir: Path, keep_version: str) -> list[Path]:
+    """List downloaded installers or partial downloads strictly newer than `keep_version` inside updates_dir."""
+    root = Path(updates_dir).resolve()
+    newer: list[Path] = []
+    for directory in (root, root / "previous"):
+        if not directory.is_dir():
+            continue
+        for entry in directory.iterdir():
+            if not entry.is_file():
+                continue
+            try:
+                resolved = entry.resolve()
+                resolved.relative_to(root)
+            except (OSError, ValueError):
+                continue
+            m = _INSTALLER_VER_RE.match(entry.name)
+            if not m:
+                continue
+            try:
+                ver = str(parse_semver(m.group(1)))
+                if compare_versions(ver, keep_version) > 0:
+                    newer.append(entry)
+            except ValueError:
+                continue
+    return newer
+
+
+def delete_newer_installers(updates_dir: Path, keep_version: str) -> list[Path]:
+    """Delete downloaded installers strictly newer than `keep_version` (never touching user data/)."""
+    deleted: list[Path] = []
+    for target in list_newer_cached_installers(updates_dir, keep_version):
+        try:
+            target.unlink(missing_ok=True)
+            deleted.append(target)
+        except OSError:
+            pass
+    marker = Path(updates_dir) / "current_installer.txt"
+    if marker.is_file():
+        try:
+            cur_text = marker.read_text(encoding="utf-8").strip()
+            if cur_text and not Path(cur_text).exists():
+                marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return deleted
+
+
 def record_pending_update(
     updates_dir: Path,
     from_version: str,
     target_version: str,
     installer_path: Path,
     system_id: str = "",
+    action: str = "update",
 ) -> Path:
     root = Path(updates_dir)
     root.mkdir(parents=True, exist_ok=True)
     pending = root / "pending_update.json"
     payload = {
+        "action": (action or "update").strip().lower(),
         "from_version": from_version,
         "target_version": target_version,
         "installer_path": str(Path(installer_path).resolve()),
@@ -151,6 +230,7 @@ def evaluate_post_update_startup(
         pending.unlink(missing_ok=True)
         return PostUpdateOutcome(had_pending=False, current_version=current_version)
 
+    action = str(data.get("action") or "update").strip().lower()
     from_ver = str(data.get("from_version") or "")
     target_ver = str(data.get("target_version") or "")
     exit_file = root / "last_install_exit_code.txt"
@@ -164,23 +244,37 @@ def evaluate_post_update_startup(
     pending.unlink(missing_ok=True)
     exit_file.unlink(missing_ok=True)
 
-    succeeded = bool(target_ver) and compare_versions(current_version, target_ver) >= 0 and (
-        exit_code in (None, 0)
-    )
+    if action == "rollback":
+        succeeded = bool(target_ver) and compare_versions(current_version, target_ver) == 0 and (
+            exit_code in (None, 0)
+        )
+        verdict = "rolled back"
+    else:
+        succeeded = bool(target_ver) and compare_versions(current_version, target_ver) >= 0 and (
+            exit_code in (None, 0)
+        )
+        verdict = "updated"
+
     if succeeded:
-        msg = f"Application updated successfully from {from_ver} to {current_version}."
+        msg = f"Application {verdict} successfully from {from_ver} to {current_version}."
         if logger:
             logger.info(
                 msg,
                 category="system",
                 system_id=system_id or None,
                 step="UpdateVerify",
-                extra={"from_version": from_ver, "target_version": target_ver, "current_version": current_version},
+                extra={
+                    "action": action,
+                    "from_version": from_ver,
+                    "target_version": target_ver,
+                    "current_version": current_version,
+                },
             )
     else:
         detail = f"installer exit code {exit_code}" if exit_code not in (None, 0) else f"still running {current_version}"
+        noun = "Rollback" if action == "rollback" else "Update"
         msg = (
-            f"Update to {target_ver} did not complete ({detail}). "
+            f"{noun} to {target_ver} did not complete ({detail}). "
             "Previous application and user data remain preserved."
         )
         if logger:
@@ -269,6 +363,7 @@ def prepare_and_launch_update(
     launcher: Callable[[Path], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleeper: Callable[[float], None] = time.sleep,
+    action: str = "update",
 ) -> InstallLaunchResult:
     wait_res = wait_for_worker_graceful_stop(
         controller,
@@ -284,13 +379,14 @@ def prepare_and_launch_update(
             reason=wait_res.reason,
         )
 
-    backup_installer = preserve_previous_installer(updates_dir, installer_path)
+    backup_installer = None if action == "rollback" else preserve_previous_installer(updates_dir, installer_path)
     record_pending_update(
         updates_dir=updates_dir,
         from_version=current_version,
         target_version=target_version,
         installer_path=installer_path,
         system_id=system_id,
+        action=action,
     )
     script = write_updater_script(
         updates_dir=updates_dir,

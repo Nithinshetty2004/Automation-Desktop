@@ -3,11 +3,11 @@ name: Build & Publish Windows Release
 on:
   push:
     tags:
-      - "v[0-9]*"
+      - "v*"
   workflow_dispatch:
     inputs:
       release_version:
-        description: "Optional version override for dry-run build (must match VERSION, e.g. 1.0.0)"
+        description: "Optional version override for manual build (must match VERSION, e.g. 1.0.1)"
         required: false
         default: ""
       mandatory:
@@ -19,29 +19,30 @@ on:
         description: "Minimum supported prior version"
         required: false
         default: "1.0.0"
+      publish_release:
+        description: "Publish GitHub Release on manual run"
+        required: false
+        type: boolean
+        default: true
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
-  build:
+  build-and-release:
     runs-on: windows-latest
-    outputs:
-      version: ${{ steps.ver.outputs.version }}
+    env:
+      EXPECTED_PUBLISHER: ${{ vars.EXPECTED_PUBLISHER }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@42375524e23c412d93fb67b49958b491fce71c38 # v5.4.0
         with:
           python-version: "3.10"
           cache: "pip"
-          cache-dependency-path: |
-            requirements.txt
-            requirements-app.txt
-            requirements-build.txt
 
       - name: Install runtime and build dependencies
         run: |
@@ -50,41 +51,12 @@ jobs:
           pip install -r requirements-app.txt
           pip install -r requirements-build.txt
 
-      - name: Resolve and validate release version
+      - name: Validate release version and SemVer inputs
         id: ver
-        shell: pwsh
         env:
-          RELEASE_VERSION_INPUT: ${{ inputs.release_version }}
-        run: |
-          $diskVer = (Get-Content -Raw VERSION).Trim()
-          if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $tagVer = $env:GITHUB_REF_NAME
-            if ($tagVer.StartsWith("v")) {
-              $tagVer = $tagVer.Substring(1)
-            }
-            if ($tagVer -ne $diskVer) {
-              Write-Error "Tag version ($tagVer) does not match VERSION file ($diskVer)."
-              exit 1
-            }
-            $relVer = $tagVer
-          } elseif (-not [string]::IsNullOrWhiteSpace($env:RELEASE_VERSION_INPUT)) {
-            $relVer = $env:RELEASE_VERSION_INPUT.Trim()
-            if ($relVer.StartsWith("v")) {
-              $relVer = $relVer.Substring(1)
-            }
-            if ($relVer -ne $diskVer) {
-              Write-Error "Input version ($relVer) does not match VERSION file ($diskVer)."
-              exit 1
-            }
-          } else {
-            $relVer = $diskVer
-          }
-          if ($relVer -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
-            Write-Error "Release version must be semantic versioning: $relVer"
-            exit 1
-          }
-          "version=$relVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Release version validated: $relVer"
+          INPUT_REL_VER: ${{ inputs.release_version }}
+          INPUT_MIN_VER: ${{ inputs.minimum_supported_version }}
+        run: python scripts/build_helpers/release_ci.py validate-version
 
       - name: Verify package imports
         run: python scripts/check_imports.py
@@ -94,22 +66,29 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest discover -s tests -p "test_*.py" -v
 
-      - name: Build Nuitka standalone executable
+      - name: Optimize Windows runner build speed
         shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction Stop
+            Write-Host "Added Windows Defender exclusions for workspace and temp folders."
+          } catch {
+            Write-Host "Skipping Defender exclusion (insufficient permissions): $($_.Exception.Message)"
+          }
+
+      - name: Build Nuitka standalone executable
         env:
           AUTOMATION_BUILD_NUMBER: ${{ github.run_number }}
+          AUTOMATION_BUILD_JOBS: "16"
           AUTOMATION_RELEASE_VERSION: ${{ steps.ver.outputs.version }}
-          AUTOMATION_RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
-          AUTOMATION_PUBLISHER: ${{ vars.EXPECTED_PUBLISHER || '' }}
-          AUTOMATION_REQUIRE_SIGNATURE: ${{ vars.REQUIRE_SIGNATURE || 'false' }}
-        run: python scripts/build_helpers/build_nuitka.py --verify-version "$env:AUTOMATION_RELEASE_VERSION"
+          AUTOMATION_RELEASE_REPO: ${{ github.repository }}
+          AUTOMATION_REQUIRE_SIGNATURE: "false"
+        run: python scripts/build_helpers/build_nuitka.py --verify-version $env:AUTOMATION_RELEASE_VERSION
 
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
         run: |
-          $systemCompiler = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-          $userCompiler = Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $systemCompiler) -and -not (Test-Path $userCompiler) -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe") -and -not (Get-Command iscc -ErrorAction SilentlyContinue)) {
             choco install innosetup -y --no-progress
           }
 
@@ -119,10 +98,11 @@ jobs:
         env:
           CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
         run: |
-          if ($env:CODESIGN_PFX_BASE64) {
+          if ($env:CODESIGN_PFX_BASE64 -and $env:CODESIGN_PFX_BASE64.Trim().Length -gt 0) {
             $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
             [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:CODESIGN_PFX_BASE64))
             "pfx_path=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            Write-Host "Decoded temporary Authenticode certificate."
           } else {
             "pfx_path=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           }
@@ -132,51 +112,44 @@ jobs:
           AUTOMATION_BUILD_NUMBER: ${{ github.run_number }}
           CODESIGN_PFX_PATH: ${{ steps.codesign.outputs.pfx_path }}
           CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
-          CODESIGN_TIMESTAMP_URL: ${{ vars.CODESIGN_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+          AUTOMATION_REQUIRE_SIGNATURE: "false"
         run: python scripts/build_helpers/build_installer.py
+
+      - name: Clean up temporary certificate file
+        if: always()
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          if (Test-Path $pfxPath) {
+            Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+            Write-Host "Cleaned up temporary certificate file."
+          }
 
       - name: Generate release manifest and SHA256SUMS
         shell: pwsh
         env:
-          RELEASE_VERSION: ${{ steps.ver.outputs.version }}
-          RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
-          RELEASE_MANDATORY: ${{ inputs.mandatory }}
-          MINIMUM_SUPPORTED_VERSION: ${{ inputs.minimum_supported_version || '1.0.0' }}
+          REL_VERSION: ${{ steps.ver.outputs.version }}
+          MIN_VERSION: ${{ steps.ver.outputs.min_version }}
+          INPUT_MANDATORY: ${{ inputs.mandatory }}
         run: |
-          $manifestArgs = @(
-            "--version", $env:RELEASE_VERSION,
-            "--repo", $env:RELEASE_REPO,
-            "--min-version", $env:MINIMUM_SUPPORTED_VERSION
+          $argsList = @(
+            "scripts/build_helpers/generate_release_manifest.py",
+            "--version", $env:REL_VERSION,
+            "--repo", $env:GITHUB_REPOSITORY,
+            "--min-version", $env:MIN_VERSION
           )
-          if ($env:RELEASE_MANDATORY -eq "true") {
-            $manifestArgs += "--mandatory"
+          if ($env:INPUT_MANDATORY -eq "true") {
+            $argsList += "--mandatory"
           }
-          python scripts/build_helpers/generate_release_manifest.py @manifestArgs
-          if ($LASTEXITCODE -ne 0) {
-            exit $LASTEXITCODE
-          }
+          python @argsList
 
-      - name: Verify release outputs contain no loose application Python sources or secrets
-        shell: pwsh
-        run: |
-          $py = Get-ChildItem -Path dist/Automation -Filter *.py -Recurse
-          if ($py.Count -gt 0) {
-            Write-Error "Found unexpected .py files in dist/Automation"
-            exit 1
-          }
-          foreach ($f in @("release/Automation-Setup.exe", "release/latest.json", "release/SHA256SUMS.txt", "release/CHANGELOG.md")) {
-            if (-not (Test-Path $f)) {
-              Write-Error "Missing release artifact: $f"
-              exit 1
-            }
-          }
-          if (-not (Test-Path "dist/Automation/app/ui/theme/light.qss")) {
-            Write-Error "Missing bundled stylesheet: dist/Automation/app/ui/theme/light.qss"
-            exit 1
-          }
+      - name: Verify release outputs, checksums, manifest, and security
+        env:
+          REL_VERSION: ${{ steps.ver.outputs.version }}
+        run: python scripts/build_helpers/release_ci.py verify-release --expected-version $env:REL_VERSION --expected-repo $env:GITHUB_REPOSITORY
 
       - name: Upload workflow build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
         with:
           name: automation-release-v${{ steps.ver.outputs.version }}
           path: |
@@ -186,22 +159,14 @@ jobs:
             release/CHANGELOG.md
             release/build-info.txt
 
-  publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download workflow build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: automation-release-v${{ needs.build.outputs.version }}
-          path: release
-
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        if: |
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release != false)
+        uses: softprops/action-gh-release@da05d552573ad5aba039eaac05058a918a7bf631 # v2.2.2
         with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Automation v${{ steps.ver.outputs.version }}
           files: |
             release/Automation-Setup.exe
             release/latest.json

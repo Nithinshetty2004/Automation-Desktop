@@ -206,6 +206,57 @@ class D4ArchitectureTests(unittest.TestCase):
             for fp in protected:
                 self.assertTrue(fp.exists(), f"Retention unexpectedly touched protected file: {fp}")
 
+    def test_extract_error_reporting_and_data_processor_shape_parsing(self):
+        from automation_engine import extract
+        from automation_engine.pdf import data_processor
+
+        # 5-item JSON list allows None for Page No. From
+        parsed = data_processor.parse_response(
+            json.dumps([
+                "01-01-1980",
+                "02-01-1980",
+                None,
+                [["Executant", "Ram", "Shyam"]],
+                [["Kasba", "24", "10", "20"]],
+            ]),
+            page_count=3,
+        )
+        self.assertEqual(parsed["Presentation Date"], "01-01-1980")
+        self.assertEqual(parsed["Page No. From"], "")
+        self.assertEqual(parsed["Page No. To"], "")
+
+        # Empty or malformed JSON names exact shape problem instead of generic message
+        with self.assertRaisesRegex(ValueError, "Fields not found: Presentation Date"):
+            data_processor.parse_response("")
+        with self.assertRaisesRegex(ValueError, "Page No. From \\(item 2\\) is int, expected text or null"):
+            data_processor.parse_response(json.dumps(["01-01-1980", "02-01-1980", 123, [], []]))
+        with self.assertRaisesRegex(ValueError, "Reply has 3 items"):
+            data_processor.parse_response(json.dumps(["a", "b", []]))
+
+        # extract.py extracts explicit Error:/WARNING: lines from processor output
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "data"
+            deed_dir = home / "downloads" / "deed_1_1980_vol2"
+            deed_dir.mkdir(parents=True)
+            pdf = deed_dir / "2_1_1980.pdf"
+            pdf.write_bytes(b"%PDF-1.4\n%%EOF")
+            (deed_dir / "meta.json").write_text(
+                json.dumps({"volume_id": "2", "doct_no": "1", "presentation_year": "1980"}),
+                encoding="utf-8",
+            )
+            fail_res = mock.MagicMock(
+                returncode=1,
+                stdout="noise\nError: Reply fields were all empty: Presentation Date\nmore",
+                stderr="WARNING: rate limited\n",
+            )
+            with mock.patch.dict(os.environ, {"AUTOMATION_HOME": str(home), "LEGACY_JSON_FALLBACK": "false"}), \
+                 mock.patch.object(extract, "ATTEMPTS", 1), \
+                 mock.patch.object(extract.subprocess, "run", return_value=fail_res):
+                with self.assertRaises(extract.ExtractionError) as ctx:
+                    extract.ensure_extracted(deed_dir)
+                self.assertIn("Error: Reply fields were all empty", str(ctx.exception))
+                self.assertIn("WARNING: rate limited", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

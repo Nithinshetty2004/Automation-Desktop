@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
-    QCheckBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
+    QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
@@ -71,6 +71,32 @@ class _InstallWorker(QObject):
     def run(self) -> None:
         try:
             st = self.service.install_and_restart(wait_timeout_s=self.wait_timeout_s)
+        except Exception as exc:
+            st = self.service.status()
+            st.state = UpdateState.FAILED
+            st.error_message = str(exc)
+        self.finished.emit(st)
+
+
+class _RollbackWorker(QObject):
+    progress = Signal(int, int, int)
+    finished = Signal(object)
+
+    def __init__(self, service: UpdateService, target_version: str, delete_newer: bool, wait_timeout_s: float = 60.0):
+        super().__init__()
+        self.service = service
+        self.target_version = target_version
+        self.delete_newer = delete_newer
+        self.wait_timeout_s = wait_timeout_s
+
+    def run(self) -> None:
+        try:
+            st = self.service.rollback_and_restart(
+                target_version=self.target_version,
+                delete_newer=self.delete_newer,
+                progress_cb=lambda p: self.progress.emit(p.bytes_downloaded, p.total_bytes, p.percent),
+                wait_timeout_s=self.wait_timeout_s,
+            )
         except Exception as exc:
             st = self.service.status()
             st.state = UpdateState.FAILED
@@ -161,6 +187,13 @@ class UpdatesTab(QWidget):
             grid.addWidget(k, idx, 0, Qt.AlignmentFlag.AlignTop)
             grid.addWidget(v, idx, 1)
             self.fields[key] = v
+
+        sel_row_idx = len(rows)
+        grid.addWidget(QLabel("Target update version", objectName="key"), sel_row_idx, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.cmb_target_version = QComboBox()
+        self.cmb_target_version.setMinimumWidth(220)
+        self.cmb_target_version.setEnabled(False)
+        grid.addWidget(self.cmb_target_version, sel_row_idx, 1, Qt.AlignmentFlag.AlignLeft)
         grid.setColumnStretch(1, 1)
         card_layout.addLayout(grid)
 
@@ -193,6 +226,38 @@ class UpdatesTab(QWidget):
         card_layout.addLayout(btn_row)
         root.addWidget(card)
 
+        rollback_card = QFrame(objectName="card")
+        rb_layout = QVBoxLayout(rollback_card)
+        rb_layout.setContentsMargins(18, 14, 18, 14)
+        rb_layout.setSpacing(8)
+        rb_layout.addWidget(QLabel("Version Rollback & Cleanup", objectName="section_title"))
+        rb_layout.addWidget(
+            QLabel(
+                "Switch back to the previous or an older available release while keeping all data in data/ intact, "
+                "and optionally delete newer downloaded update files.",
+                objectName="muted",
+            )
+        )
+        rb_controls = QHBoxLayout()
+        rb_controls.setSpacing(10)
+        rb_controls.addWidget(QLabel("Rollback version:", objectName="key"))
+        self.cmb_rollback_version = QComboBox()
+        self.cmb_rollback_version.setMinimumWidth(240)
+        rb_controls.addWidget(self.cmb_rollback_version)
+        self.chk_delete_newer = QCheckBox("Delete newer downloaded update files")
+        self.chk_delete_newer.setChecked(True)
+        rb_controls.addWidget(self.chk_delete_newer)
+        rb_controls.addStretch(1)
+        self.btn_delete_newer = QPushButton("Delete Newer Updates")
+        self.btn_rollback = QPushButton("Rollback & Restart", objectName="danger")
+        rb_controls.addWidget(self.btn_delete_newer)
+        rb_controls.addWidget(self.btn_rollback)
+        rb_layout.addLayout(rb_controls)
+        self.rollback_info_lbl = QLabel("", objectName="muted")
+        self.rollback_info_lbl.setWordWrap(True)
+        rb_layout.addWidget(self.rollback_info_lbl)
+        root.addWidget(rollback_card)
+
         notes_card = QFrame(objectName="card")
         notes_layout = QVBoxLayout(notes_card)
         notes_layout.setContentsMargins(18, 14, 18, 14)
@@ -205,11 +270,15 @@ class UpdatesTab(QWidget):
         root.addWidget(notes_card, 1)
 
         self.chk_auto.toggled.connect(self.update_service.set_auto_check)
+        self.cmb_target_version.currentIndexChanged.connect(self._on_target_version_changed)
+        self.cmb_rollback_version.currentIndexChanged.connect(self._on_rollback_version_changed)
         self.btn_check.clicked.connect(lambda: self.check_updates_async(force=True))
         self.btn_download.clicked.connect(self.download_update_async)
         self.btn_install.clicked.connect(self.install_update_clicked)
         self.btn_restart_update.clicked.connect(self.restart_and_update_clicked)
         self.btn_notes.clicked.connect(self._view_release_notes)
+        self.btn_delete_newer.clicked.connect(self._delete_newer_updates_clicked)
+        self.btn_rollback.clicked.connect(self.rollback_and_restart_clicked)
 
         self.apply_status(self.update_service.status())
 
@@ -275,6 +344,64 @@ class UpdatesTab(QWidget):
         self.btn_restart_update.setEnabled(ready_to_install)
         self.btn_notes.setVisible(has_notes)
         self.btn_notes.setEnabled(has_notes)
+
+        # Populate target update versions (newest first, default newest)
+        self.cmb_target_version.blockSignals(True)
+        self.cmb_target_version.clear()
+        releases = st.available_releases or ([st.manifest] if st.manifest else [])
+        newest_ver = releases[0].version if releases else ""
+        sel_idx = 0
+        for i, rel in enumerate(releases):
+            tag = f"v{rel.version}"
+            tags = []
+            if rel.version == newest_ver:
+                tags.append("Newest - Default")
+            if rel.version == st.installed_version:
+                tags.append("Current")
+            label = f"{tag} ({', '.join(tags)})" if tags else tag
+            self.cmb_target_version.addItem(label, rel.version)
+            if rel.version == (st.selected_version or st.latest_version):
+                sel_idx = i
+        if releases:
+            self.cmb_target_version.setCurrentIndex(sel_idx)
+        self.cmb_target_version.setEnabled((not in_progress) and len(releases) > 0)
+        self.cmb_target_version.blockSignals(False)
+
+        # Populate rollback versions (previous / older versions first)
+        self.cmb_rollback_version.blockSignals(True)
+        self.cmb_rollback_version.clear()
+        rb_vers = list(st.rollback_versions or [])
+        local_set = set(st.local_rollback_versions or [])
+        rb_idx = 0
+        for i, ver in enumerate(rb_vers):
+            parts = []
+            if i == 0:
+                parts.append("Previous - Default")
+            parts.append("Cached" if ver in local_set else "Download")
+            self.cmb_rollback_version.addItem(f"v{ver} ({', '.join(parts)})", ver)
+            if ver == st.selected_rollback_version:
+                rb_idx = i
+        if rb_vers:
+            self.cmb_rollback_version.setCurrentIndex(rb_idx)
+        self.cmb_rollback_version.setEnabled((not in_progress) and len(rb_vers) > 0)
+        self.cmb_rollback_version.blockSignals(False)
+
+        selected_rb = self.cmb_rollback_version.currentData() or st.installed_version
+        newer_cached = self.update_service.newer_cached_installers(str(selected_rb or st.installed_version))
+        can_rollback = (not in_progress) and bool(rb_vers)
+        self.btn_rollback.setEnabled(can_rollback)
+        self.btn_delete_newer.setEnabled((not in_progress) and bool(self.update_service.newer_cached_installers()))
+        if rb_vers:
+            cached_txt = (
+                f"{len(newer_cached)} newer downloaded installer(s) will be removed on rollback."
+                if newer_cached
+                else "Older releases are ready for rollback."
+            )
+            self.rollback_info_lbl.setText(cached_txt)
+        else:
+            self.rollback_info_lbl.setText(
+                "No older releases detected yet. Check for updates or keep a prior installer cached to roll back."
+            )
 
         if self.on_status_changed:
             self.on_status_changed(st)
@@ -399,6 +526,107 @@ class UpdatesTab(QWidget):
                 self._threads.remove(pair)
                 w.deleteLater()
                 t.deleteLater()
+
+    def _on_target_version_changed(self, idx: int) -> None:
+        if self._busy or idx < 0:
+            return
+        ver = self.cmb_target_version.itemData(idx)
+        if not ver:
+            return
+        try:
+            st = self.update_service.select_target_version(str(ver))
+            self.apply_status(st)
+        except Exception as exc:
+            QMessageBox.warning(self, f"{APP_NAME} - Version Selection", str(exc))
+
+    def _on_rollback_version_changed(self, idx: int) -> None:
+        if self._busy or idx < 0:
+            return
+        ver = self.cmb_rollback_version.itemData(idx)
+        if not ver:
+            return
+        try:
+            st = self.update_service.select_rollback_version(str(ver))
+            self.apply_status(st)
+        except Exception as exc:
+            QMessageBox.warning(self, f"{APP_NAME} - Rollback Selection", str(exc))
+
+    def _delete_newer_updates_clicked(self) -> None:
+        if self._busy:
+            return
+        newer = self.update_service.newer_cached_installers()
+        if not newer:
+            QMessageBox.information(self, f"{APP_NAME} - Delete Updates", "No newer downloaded update files found.")
+            return
+        names = "\n".join(f"• {p.name}" for p in newer[:8])
+        if len(newer) > 8:
+            names += f"\n• ...and {len(newer) - 8} more"
+        if QMessageBox.question(
+            self,
+            f"{APP_NAME} - Delete Newer Updates",
+            f"Delete {len(newer)} downloaded newer update file(s)?\n\n{names}\n\nUser data in data/ will not be touched.",
+            SB.Yes | SB.No,
+            SB.Yes,
+        ) != SB.Yes:
+            return
+        deleted = self.update_service.delete_downloaded_updates()
+        self.apply_status(self.update_service.status())
+        QMessageBox.information(
+            self,
+            f"{APP_NAME} - Delete Updates",
+            f"Deleted {len(deleted)} downloaded update file(s).",
+        )
+
+    def rollback_and_restart_clicked(self) -> None:
+        if self._busy:
+            return
+        ver = str(self.cmb_rollback_version.currentData() or "").strip()
+        if not ver:
+            return
+        st = self.update_service.status()
+        delete_newer = self.chk_delete_newer.isChecked()
+        newer_files = self.update_service.newer_cached_installers(ver) if delete_newer else []
+        ctl = self.update_service.ctl
+        worker_running = ctl is not None and ctl.snapshot().state != RunState.STOPPED
+
+        msg = (
+            f"Roll back Automation from v{st.installed_version} to v{ver}?\n\n"
+            "• User data in data/ (.env, Excel files, logs, downloads) will be preserved.\n"
+        )
+        if delete_newer and newer_files:
+            msg += f"• {len(newer_files)} newer downloaded update file(s) will be deleted cleanly.\n"
+        elif delete_newer:
+            msg += "• Any newer cached update installers will be removed cleanly.\n"
+        if worker_running:
+            msg += (
+                "• The running worker will be asked to stop gracefully after its current deed "
+                "before the rollback installer runs and Automation relaunches."
+            )
+        else:
+            msg += "• Automation will close, run the selected older installer, and relaunch automatically."
+
+        if QMessageBox.question(
+            self,
+            f"{APP_NAME} - Rollback Version",
+            msg,
+            SB.Yes | SB.No,
+            SB.No,
+        ) != SB.Yes:
+            return
+
+        self._busy = True
+        st.state = UpdateState.WAITING_FOR_WORKER if worker_running else UpdateState.INSTALLING
+        self.apply_status(st)
+
+        thread = QThread(self)
+        worker = _RollbackWorker(self.update_service, ver, delete_newer=delete_newer, wait_timeout_s=60.0)
+        worker.moveToThread(thread)
+        self._threads.append((thread, worker))
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_download_progress, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(self._on_install_finished, Qt.ConnectionType.QueuedConnection)
+        thread.finished.connect(self._cleanup_finished_threads, Qt.ConnectionType.QueuedConnection)
+        thread.start()
 
     def _view_release_notes(self) -> None:
         st = self.update_service.status()

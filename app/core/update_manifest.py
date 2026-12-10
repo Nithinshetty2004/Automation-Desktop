@@ -138,3 +138,136 @@ def fetch_manifest(
             raise urllib.error.HTTPError(validated_url, status, "HTTP error", resp.headers, None)
         body = resp.read()
     return parse_manifest(body, allow_local_http=allow_local_http)
+
+
+def _fetch_json_or_text(url: str, headers: dict[str, str] | None = None, timeout_s: float = 15.0, allow_local_http: bool = True) -> bytes:
+    validated_url = validate_download_url(url, allow_local_http=allow_local_http)
+    req_headers = {"Accept": "application/json, text/plain;q=0.8", "User-Agent": "Automation-Updater/1.0"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(validated_url, headers=req_headers, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        status = getattr(resp, "status", 200)
+        if status >= 400:
+            raise urllib.error.HTTPError(validated_url, status, "HTTP error", resp.headers, None)
+        return resp.read()
+
+
+def _sha256_from_sums_text(sums_text: str, filename: str) -> str:
+    for line in sums_text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and _SHA256_RE.match(parts[0]):
+            target = parts[-1].lstrip("*").strip()
+            if target == filename or target.endswith(f"/{filename}"):
+                return parts[0].lower()
+    return ""
+
+
+def fetch_github_releases(
+    repository: str,
+    timeout_s: float = 15.0,
+    headers: dict[str, str] | None = None,
+    allow_local_http: bool = True,
+    limit: int = 20,
+    api_url: str = "",
+) -> list[UpdateManifest]:
+    """Fetch available non-draft GitHub Releases for `repository` as UpdateManifest objects (newest first)."""
+    repo = (repository or "").strip().strip("/")
+    url = (api_url or "").strip()
+    if not url:
+        if not repo or "/" not in repo:
+            return []
+        url = f"https://api.github.com/repos/{repo}/releases?per_page={max(1, min(100, int(limit)))}"
+
+    body = _fetch_json_or_text(url, headers=headers, timeout_s=timeout_s, allow_local_http=allow_local_http)
+    try:
+        items = json.loads(body.decode("utf-8", errors="strict"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ManifestValidationError(f"Invalid releases JSON: {exc}") from exc
+    if not isinstance(items, list):
+        raise ManifestValidationError("GitHub releases response must be a JSON array.")
+
+    by_ver: dict[str, UpdateManifest] = {}
+    for rel in items:
+        if not isinstance(rel, dict) or rel.get("draft"):
+            continue
+        raw_tag = str(rel.get("tag_name") or "").strip()
+        try:
+            rel_ver = str(parse_semver(raw_tag))
+        except ValueError:
+            continue
+        assets = rel.get("assets") or []
+        if not isinstance(assets, list):
+            assets = []
+
+        manifest_asset = None
+        exe_asset = None
+        sums_asset = None
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            name = str(asset.get("name") or "").strip()
+            low = name.lower()
+            if low == "latest.json":
+                manifest_asset = asset
+            elif low == "automation-setup.exe" or (exe_asset is None and low.endswith(".exe")):
+                exe_asset = asset
+            elif low == "sha256sums.txt":
+                sums_asset = asset
+
+        manifest: UpdateManifest | None = None
+        if manifest_asset and manifest_asset.get("browser_download_url"):
+            try:
+                manifest = fetch_manifest(
+                    str(manifest_asset["browser_download_url"]),
+                    timeout_s=timeout_s,
+                    headers=headers,
+                    allow_local_http=allow_local_http,
+                )
+            except Exception:
+                manifest = None
+
+        if manifest is None and exe_asset and exe_asset.get("browser_download_url"):
+            exe_url = str(exe_asset["browser_download_url"])
+            exe_name = str(exe_asset.get("name") or "Automation-Setup.exe")
+            sha = ""
+            raw_digest = str(exe_asset.get("digest") or "").strip().lower()
+            if raw_digest.startswith("sha256:"):
+                cand = raw_digest.split(":", 1)[1].strip()
+                if _SHA256_RE.match(cand):
+                    sha = cand
+            if not sha and sums_asset and sums_asset.get("browser_download_url"):
+                try:
+                    sums_raw = _fetch_json_or_text(
+                        str(sums_asset["browser_download_url"]),
+                        headers=headers,
+                        timeout_s=timeout_s,
+                        allow_local_http=allow_local_http,
+                    ).decode("utf-8", errors="replace")
+                    sha = _sha256_from_sums_text(sums_raw, exe_name)
+                except Exception:
+                    sha = ""
+            if sha:
+                rel_date = str(rel.get("published_at") or rel.get("created_at") or "").strip() or "unknown"
+                notes = str(rel.get("body") or "").strip() or f"Release {rel_ver}"
+                try:
+                    manifest = parse_manifest(
+                        {
+                            "version": rel_ver,
+                            "minimum_supported_version": "1.0.0",
+                            "release_date": rel_date,
+                            "download_url": exe_url,
+                            "sha256": sha,
+                            "mandatory": False,
+                            "release_notes": notes,
+                        },
+                        allow_local_http=allow_local_http,
+                    )
+                except ManifestValidationError:
+                    manifest = None
+
+        if manifest is not None and manifest.version not in by_ver:
+            by_ver[manifest.version] = manifest
+
+    return sorted(by_ver.values(), key=lambda m: parse_semver(m.version), reverse=True)
+

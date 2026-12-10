@@ -53,6 +53,16 @@ def _verify_no_leaked_sources_or_secrets(dist_dir: Path) -> None:
         raise RuntimeError(f"Loose application .py files found in dist: {leaked_py[:10]}")
 
 
+def default_jobs(explicit_jobs: int | str | None = None) -> int:
+    """Resolve Nuitka parallel compiler worker count cleanly: 8 locally, 16 on GitHub Actions."""
+    raw = str(explicit_jobs or os.getenv("AUTOMATION_BUILD_JOBS") or "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        return int(raw)
+    if os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true":
+        return max(16, (os.cpu_count() or 4) * 4)
+    return 8
+
+
 def build(
     build_number: str = "1",
     clean: bool = True,
@@ -61,6 +71,8 @@ def build(
     manifest_url: str = "",
     expected_publisher: str = "",
     require_signature: bool = False,
+    jobs: int | str | None = None,
+    low_memory: bool = False,
 ) -> Path:
     version = str(parse_semver(read_app_version(ROOT)))
     if expected_version:
@@ -122,15 +134,15 @@ def build(
     resources_dir = ROOT / "resources"
     light_qss = ROOT / "app" / "ui" / "theme" / "light.qss"
 
+    job_count = default_jobs(jobs)
     cmd = [
         sys.executable,
         "-m",
         "nuitka",
         "--standalone",
         "--assume-yes-for-downloads",
-        "--low-memory",
         "--lto=no",
-        "--jobs=4",
+        f"--jobs={job_count}",
         "--windows-console-mode=disable",
         f"--windows-icon-from-ico={icon_ico}",
         "--company-name=Automation",
@@ -172,9 +184,12 @@ def build(
         "--nofollow-import-to=pytest",
         str(ROOT / "app_main.py"),
     ]
+    if low_memory or os.getenv("AUTOMATION_LOW_MEMORY", "").strip().lower() in ("1", "true", "yes"):
+        cmd.insert(cmd.index("--lto=no"), "--low-memory")
 
     env = {**os.environ, "PYTHONPATH": str(ROOT)}
-    print("Running Nuitka build:")
+    env.setdefault("NUITKA_CACHE_DIR", str(ROOT / "build" / "nuitka_cache"))
+    print(f"Running Nuitka build (jobs={job_count}):")
     print(" ", " ".join(cmd))
     subprocess.run(cmd, cwd=ROOT, env=env, check=True)
 
@@ -217,8 +232,10 @@ def main() -> int:
     ap.add_argument("--verify-version", default=os.getenv("AUTOMATION_RELEASE_VERSION", ""))
     ap.add_argument("--repo", default=os.getenv("AUTOMATION_RELEASE_REPO", os.getenv("GITHUB_REPOSITORY", "")))
     ap.add_argument("--manifest-url", default=os.getenv("AUTOMATION_MANIFEST_URL", ""))
-    ap.add_argument("--expected-publisher", default=os.getenv("AUTOMATION_PUBLISHER", ""))
+    ap.add_argument("--expected-publisher", default=os.getenv("AUTOMATION_PUBLISHER") or os.getenv("EXPECTED_PUBLISHER", ""))
     ap.add_argument("--require-signature", action="store_true")
+    ap.add_argument("--jobs", type=int, default=0, help="Nuitka compiler jobs (default: 8 local, 16 on GitHub)")
+    ap.add_argument("--low-memory", action="store_true", help="Pass --low-memory to Nuitka")
     args = ap.parse_args()
 
     build(
@@ -231,6 +248,8 @@ def main() -> int:
         require_signature=args.require_signature or (
             os.getenv("AUTOMATION_REQUIRE_SIGNATURE", "").strip().lower() in ("1", "true", "yes")
         ),
+        jobs=args.jobs or None,
+        low_memory=args.low_memory,
     )
     return 0
 

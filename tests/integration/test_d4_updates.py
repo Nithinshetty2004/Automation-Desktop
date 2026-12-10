@@ -21,8 +21,8 @@ from app.core.applog import AppLogger, LogQuery  # noqa: E402
 from app.core.controller import RunState, Snapshot  # noqa: E402
 from app.core.paths import Paths  # noqa: E402
 from app.core.update_downloader import DownloadError, download_installer  # noqa: E402
-from app.core.update_installer import evaluate_post_update_startup  # noqa: E402
-from app.core.update_manifest import ManifestValidationError, parse_manifest  # noqa: E402
+from app.core.update_installer import evaluate_post_update_startup, record_pending_update  # noqa: E402
+from app.core.update_manifest import ManifestValidationError, fetch_github_releases, parse_manifest  # noqa: E402
 from app.core.update_service import UpdateConfig, UpdateService, UpdateState  # noqa: E402
 from app.core.update_verifier import compute_sha256, verify_installer  # noqa: E402
 from app.core.version_service import compare_versions, is_newer_version, is_version_below, parse_semver  # noqa: E402
@@ -407,6 +407,168 @@ class UpdateSystemTests(unittest.TestCase):
             win.safe_restart.shutdown()
             win.close()
             self.app.processEvents()
+
+    def test_multi_version_selection_rollback_and_delete_newer_updates(self):
+        pe_new = _make_fake_pe_bytes(16384)
+        pe_prev = _make_fake_pe_bytes(12288)
+        pe_old = _make_fake_pe_bytes(10240)
+        sha_new = compute_sha256_bytes(pe_new)
+        sha_prev = compute_sha256_bytes(pe_prev)
+        sha_old = compute_sha256_bytes(pe_old)
+
+        # Installed version in repo VERSION is currently >= 1.0.1 (e.g. 1.0.1)
+        m_latest = {
+            "version": "2.0.0",
+            "minimum_supported_version": "1.0.0",
+            "release_date": "2026-12-10T10:00:00Z",
+            "download_url": "https://github.com/example-owner/Automation/releases/download/v2.0.0/Automation-Setup.exe",
+            "sha256": sha_new,
+            "mandatory": False,
+            "release_notes": "Release 2.0.0",
+        }
+        m_mid = {
+            "version": "1.5.0",
+            "minimum_supported_version": "1.0.0",
+            "release_date": "2026-12-09T10:00:00Z",
+            "download_url": "https://github.com/example-owner/Automation/releases/download/v1.5.0/Automation-Setup.exe",
+            "sha256": sha_new,
+            "mandatory": False,
+            "release_notes": "Release 1.5.0",
+        }
+        releases_json = json.dumps([
+            {
+                "tag_name": "v2.0.0",
+                "draft": False,
+                "published_at": "2026-12-10T10:00:00Z",
+                "body": "Release 2.0.0",
+                "assets": [
+                    {"name": "latest.json", "browser_download_url": "https://github.com/example-owner/Automation/releases/download/v2.0.0/latest.json"},
+                    {"name": "Automation-Setup.exe", "browser_download_url": m_latest["download_url"], "digest": f"sha256:{sha_new}"},
+                ],
+            },
+            {
+                "tag_name": "v1.5.0",
+                "draft": False,
+                "published_at": "2026-12-09T10:00:00Z",
+                "body": "Release 1.5.0",
+                "assets": [
+                    {"name": "Automation-Setup.exe", "browser_download_url": m_mid["download_url"], "digest": f"sha256:{sha_new}"},
+                ],
+            },
+            {
+                "tag_name": "v1.0.0",
+                "draft": False,
+                "published_at": "2026-12-07T10:00:00Z",
+                "body": "Initial v1.0.0",
+                "assets": [
+                    {"name": "Automation-Setup.exe", "browser_download_url": "https://github.com/example-owner/Automation/releases/download/v1.0.0/Automation-Setup.exe", "digest": f"sha256:{sha_prev}"},
+                ],
+            },
+            {
+                "tag_name": "v0.9.0",
+                "draft": False,
+                "published_at": "2026-12-01T10:00:00Z",
+                "body": "Older v0.9.0",
+                "assets": [
+                    {"name": "Automation-Setup.exe", "browser_download_url": "https://github.com/example-owner/Automation/releases/download/v0.9.0/Automation-Setup.exe"},
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/example-owner/Automation/releases/download/v0.9.0/SHA256SUMS.txt"},
+                ],
+            },
+        ]).encode("utf-8")
+
+        def fake_urlopen(req, timeout=15.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "api.github.com/repos/example-owner/Automation/releases" in url:
+                return _FakeHTTPResponse(releases_json, headers={"Content-Length": str(len(releases_json))})
+            if url.endswith("/releases/latest/download/latest.json") or url.endswith("/v2.0.0/latest.json"):
+                b = json.dumps(m_latest).encode("utf-8")
+                return _FakeHTTPResponse(b, headers={"Content-Length": str(len(b))})
+            if url.endswith("/v0.9.0/SHA256SUMS.txt"):
+                b = f"{sha_old}  Automation-Setup.exe\n".encode("utf-8")
+                return _FakeHTTPResponse(b, headers={"Content-Length": str(len(b))})
+            if url.endswith("/v2.0.0/Automation-Setup.exe") or url.endswith("/v1.5.0/Automation-Setup.exe"):
+                return _FakeHTTPResponse(pe_new, headers={"Content-Length": str(len(pe_new))})
+            if url.endswith("/v1.0.0/Automation-Setup.exe"):
+                return _FakeHTTPResponse(pe_prev, headers={"Content-Length": str(len(pe_prev))})
+            if url.endswith("/v0.9.0/Automation-Setup.exe"):
+                return _FakeHTTPResponse(pe_old, headers={"Content-Length": str(len(pe_old))})
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+        # Pre-seed a newer cached update installer and partial file, plus important user data
+        (self.home / "worklist.xlsx").write_bytes(b"USER_WORKLIST_KEEP")
+        self.updates.mkdir(parents=True, exist_ok=True)
+        newer_cached = self.updates / "Automation-Setup-2.0.0.exe"
+        newer_cached.write_bytes(pe_new)
+        newer_part = self.updates / "Automation-Setup-2.1.0.exe.part"
+        newer_part.write_bytes(b"partial")
+
+        ctl = FakeController(self.paths)
+        cfg = UpdateConfig(repository="example-owner/Automation", auto_check=False)
+        svc = UpdateService(paths=self.paths, controller=ctl, logger=self.logger, config=cfg)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            rels = fetch_github_releases("example-owner/Automation")
+            self.assertEqual([r.version for r in rels], ["2.0.0", "1.5.0", "1.0.0", "0.9.0"])
+
+            st = svc.check_for_updates(force=True)
+            # Default update is newest (2.0.0), and cached 2.0.0 verifies cleanly as READY_TO_INSTALL
+            self.assertEqual(st.selected_version, "2.0.0")
+            self.assertEqual(st.upgrade_versions, ["2.0.0", "1.5.0"])
+            # Default rollback is previous older release (1.0.0), older (0.9.0) also listed
+            self.assertEqual(st.rollback_versions, ["1.0.0", "0.9.0"])
+            self.assertEqual(st.selected_rollback_version, "1.0.0")
+
+            # Selecting a non-newest upgrade version (1.5.0) works cleanly
+            st_mid = svc.select_target_version("1.5.0")
+            self.assertEqual(st_mid.selected_version, "1.5.0")
+            self.assertEqual(st_mid.latest_version, "1.5.0")
+            self.assertEqual(st_mid.state, UpdateState.UPDATE_AVAILABLE)
+
+            # UI reflects both dropdowns with defaults
+            win = MainWindow(ctl=ctl, update_service=svc)
+            try:
+                self.assertEqual(win.updates_tab.cmb_target_version.currentData(), "1.5.0")
+                self.assertEqual(win.updates_tab.cmb_rollback_version.currentData(), "1.0.0")
+                self.assertTrue(win.updates_tab.btn_rollback.isEnabled())
+            finally:
+                win.timer.stop()
+                win.files_tab.shutdown()
+                win.updates_tab.shutdown()
+                win.safe_restart.shutdown()
+                win.close()
+                self.app.processEvents()
+
+            # Rollback to default previous version (1.0.0) & delete newer cached updates
+            launched_scripts: list[Path] = []
+            closed = [False]
+            rb_st = svc.rollback_and_restart(
+                delete_newer=True,
+                on_request_app_close=lambda: closed.__setitem__(0, True),
+                launcher=launched_scripts.append,
+                target_exe=self.root / "app" / "Automation.exe",
+                install_dir=self.root / "app",
+            )
+            self.assertEqual(rb_st.state, UpdateState.RESTARTING)
+            self.assertTrue(closed[0])
+            self.assertEqual(len(launched_scripts), 1)
+            self.assertTrue((self.updates / "Automation-Setup-1.0.0.exe").is_file())
+            self.assertFalse(newer_cached.exists())
+            self.assertFalse(newer_part.exists())
+            self.assertEqual((self.home / "worklist.xlsx").read_bytes(), b"USER_WORKLIST_KEEP")
+            self.assertEqual((self.home / ".env").read_text(encoding="utf-8"), "SYSTEM_ID=SYS-01\n")
+
+        # Post-rollback startup evaluation distinguishes failed unchanged version vs succeeded rollback
+        (self.updates / "last_install_exit_code.txt").write_text("0", encoding="utf-8")
+        fail_rb = evaluate_post_update_startup("1.0.1", self.updates, logger=self.logger, system_id="SYS-01")
+        self.assertTrue(fail_rb.had_pending)
+        self.assertFalse(fail_rb.succeeded)
+
+        record_pending_update(self.updates, "1.0.1", "1.0.0", self.updates / "Automation-Setup-1.0.0.exe", action="rollback")
+        (self.updates / "last_install_exit_code.txt").write_text("0", encoding="utf-8")
+        ok_rb = evaluate_post_update_startup("1.0.0", self.updates, logger=self.logger, system_id="SYS-01")
+        self.assertTrue(ok_rb.had_pending)
+        self.assertTrue(ok_rb.succeeded)
+        self.assertIn("rolled back", ok_rb.message.lower())
 
 
 def compute_sha256_bytes(data: bytes) -> str:
