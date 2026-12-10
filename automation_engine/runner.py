@@ -125,13 +125,18 @@ def _ensure_search_index(page, record, cells):
             log("Deed form still open after a failed deed; using its Back button")
             back = page.locator("#backbtn:visible")
             (back.first if back.count() else page.locator("button:visible", has_text="Back").first).click()
-        if _on_worklist(page):
-            log("Back returned to the volume list; reopening the volume")
-            return _reopen(page, record)
-        page.locator("#deed_status").wait_for(state="visible", timeout=SEARCH_INDEX_TIMEOUT_MS)
-        page.locator("#addVolumeBtn").wait_for(state="hidden", timeout=SEARCH_INDEX_TIMEOUT_MS)
-        log("On Search Index, continuing with the next deed (no reopen)")
-        return cells
+        # Poll both outcomes so whichever page loads first is acted on at once,
+        # instead of waiting the full timeout for a Search Index that never comes.
+        deadline = time.monotonic() + SEARCH_INDEX_TIMEOUT_MS / 1000
+        while time.monotonic() < deadline:
+            if _on_search_index(page):
+                log("On Search Index, continuing with the next deed (no reopen)")
+                return cells
+            if _on_worklist(page):
+                log("Back returned to the volume list; reopening the volume")
+                return _reopen(page, record)
+            page.wait_for_timeout(250)
+        raise PWTimeout(f"neither Search Index nor the volume list appeared in {SEARCH_INDEX_TIMEOUT_MS}ms")
     except PWTimeout as exc:
         log(
             f"Search Index not reached within {SEARCH_INDEX_TIMEOUT_MS}ms "
