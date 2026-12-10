@@ -396,11 +396,41 @@ def _property_from_dict(prop):
     ]
 
 
+_LIST_FIELDS = (
+    ("Presentation Date", (str,), "text"),
+    ("Registration Date", (str,), "text"),
+    ("Page No. From", (str, type(None)), "text or null"),
+    ("Parties", (list,), "list"),
+    ("Properties", (list,), "list"),
+)
+
+
+def _describe_shape_problem(parsed):
+    """Name the exact field that stopped valid JSON from being accepted."""
+    if isinstance(parsed, dict):
+        known = ("Presentation Date", "Registration Date", "Page No. From",
+                 "Page No. To", "Parties", "Properties")
+        if not any(k in parsed for k in known):
+            return "Reply has none of the expected fields. Fields not found: Presentation Date, Registration Date, Page No. From, Parties, Properties"
+        return "Reply fields were all empty: Presentation Date, Registration Date, Page No. From, Parties, Properties"
+
+    if len(parsed) not in (4, 5):
+        return f"Reply has {len(parsed)} items, expected 5 (or 4 without Page No. From)"
+
+    fields = _LIST_FIELDS if len(parsed) == 5 else _LIST_FIELDS[:2] + _LIST_FIELDS[3:]
+    bad = [
+        f"{name} (item {i}) is {type(value).__name__}, expected {expected}"
+        for i, ((name, types, expected), value) in enumerate(zip(fields, parsed))
+        if not isinstance(value, types)
+    ]
+    return "Reply field error: " + "; ".join(bad) if bad else "Reply layout not recognised"
+
+
 def parse_response(response_text, page_count=None):
     text = (response_text or "").strip()
 
     if not text:
-        raise ValueError("Gemini returned an empty response")
+        raise ValueError("Reply was empty. Fields not found: Presentation Date, Registration Date, Page No. From, Parties, Properties")
     if page_count is not None and (not isinstance(page_count, int) or page_count < 1):
         raise ValueError(f"page_count must be a positive integer, got {page_count!r}")
 
@@ -422,7 +452,7 @@ def parse_response(response_text, page_count=None):
         and len(parsed) == 5
         and isinstance(parsed[0], str)
         and isinstance(parsed[1], str)
-        and isinstance(parsed[2], str)
+        and isinstance(parsed[2], (str, type(None)))
         and isinstance(parsed[3], list)
         and isinstance(parsed[4], list)
     ):
@@ -512,6 +542,9 @@ def parse_response(response_text, page_count=None):
         )):
             return data
 
+    if isinstance(parsed, (list, dict)):
+        raise ValueError(_describe_shape_problem(parsed))
+
     # Otherwise parse the compact tagged format.
     text = text.replace("```", "")
 
@@ -574,8 +607,8 @@ def parse_response(response_text, page_count=None):
 
     if recognised == 0:
         raise ValueError(
-            "Gemini response was neither valid extraction JSON nor recognised "
-            f"tagged lines. Response starts with: {text[:300]!r}"
+            "Reply could not be read as extraction data. "
+            "Fields not found: Presentation Date, Registration Date, Page No. From, Parties, Properties"
         )
 
     if page_count is not None and data["Page No. From"]:

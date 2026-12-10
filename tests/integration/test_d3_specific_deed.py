@@ -104,6 +104,9 @@ class RunnerSpecificDeedTests(unittest.TestCase):
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
 
+        import numpy  # noqa: F401
+        import openpyxl  # noqa: F401
+
         stubs = {
             "playwright": mock.MagicMock(),
             "playwright.sync_api": mock.MagicMock(),
@@ -164,7 +167,7 @@ class RunnerSpecificDeedTests(unittest.TestCase):
             {"registration_office": "Purnea Sadar", "volume_year": "1977", "volume_no": "39", "book_no": "1"},
             {"registration_office": "Purnea Sadar", "volume_year": "1978", "volume_no": "40", "book_no": "1"},
         ]
-        # Hint points to volume 40 (even though ONLY_VOLUMES=39)
+        # With ONLY_VOLUMES unset, hint points directly to volume 40
         (self.out_dir / "state.json").write_text(
             json.dumps({"deeds": {"purnea sadar|1978|40|1#2001": {"status": "needs_review"}}, "volumes": {}}),
             encoding="utf-8",
@@ -172,7 +175,8 @@ class RunnerSpecificDeedTests(unittest.TestCase):
         folder = self.out_dir / "deed_2001_1978_vol99"
         folder.mkdir()
 
-        with mock.patch.dict(os.environ, {"DEED_NO": "2001"}), \
+        with mock.patch.object(self.runner, "ONLY_VOLUMES", []), \
+             mock.patch.dict(os.environ, {"DEED_NO": "2001"}), \
              mock.patch.object(self.runner, "prepare_worklist", return_value=records), \
              mock.patch.object(self.runner, "thana"), \
              mock.patch.object(self.runner, "launch_or_attach", return_value=(mock.MagicMock(), mock.MagicMock())), \
@@ -193,7 +197,8 @@ class RunnerSpecificDeedTests(unittest.TestCase):
             json.dumps({"deeds": {"purnea sadar|1978|40|1#2001": {"status": "submitted"}}, "volumes": {}}),
             encoding="utf-8",
         )
-        with mock.patch.dict(os.environ, {"DEED_NO": "2001"}), \
+        with mock.patch.object(self.runner, "ONLY_VOLUMES", []), \
+             mock.patch.dict(os.environ, {"DEED_NO": "2001"}), \
              mock.patch.object(self.runner, "prepare_worklist", return_value=records), \
              mock.patch.object(self.runner, "thana"), \
              mock.patch.object(self.runner, "launch_or_attach", return_value=(mock.MagicMock(), mock.MagicMock())), \
@@ -201,6 +206,51 @@ class RunnerSpecificDeedTests(unittest.TestCase):
              mock.patch.object(self.runner, "_handle_deed") as handle_mock:
             with self.assertRaises(StopRun):
                 self.runner.run()
+            handle_mock.assert_not_called()
+
+    def test_only_volumes_and_deed_no_work_together(self):
+        records = [
+            {"registration_office": "Purnea Sadar", "volume_year": "1977", "volume_no": "39", "book_no": "1"},
+            {"registration_office": "Purnea Sadar", "volume_year": "1978", "volume_no": "40", "book_no": "1"},
+        ]
+        # Even if state.json mentions 2001 in volume 40, ONLY_VOLUMES=39 restricts search strictly to volume 39
+        (self.out_dir / "state.json").write_text(
+            json.dumps({"deeds": {"purnea sadar|1978|40|1#2001": {"status": "needs_review"}}, "volumes": {}}),
+            encoding="utf-8",
+        )
+        folder = self.out_dir / "deed_2001_1977_vol39"
+        folder.mkdir()
+
+        with mock.patch.object(self.runner, "ONLY_VOLUMES", ["39"]), \
+             mock.patch.dict(os.environ, {"DEED_NO": "2001"}), \
+             mock.patch.object(self.runner, "prepare_worklist", return_value=records), \
+             mock.patch.object(self.runner, "thana"), \
+             mock.patch.object(self.runner, "launch_or_attach", return_value=(mock.MagicMock(), mock.MagicMock())), \
+             mock.patch.object(self.runner, "login", return_value=True), \
+             mock.patch.object(self.runner, "find_worklist_row", return_value=(mock.MagicMock(), ["5", "Purnea Sadar", "1977", "39", "1"])) as find_row, \
+             mock.patch.object(self.runner, "process_volume", return_value=self.deed.Outcome("ready")), \
+             mock.patch.object(self.runner, "download_next", return_value=self.deed.Outcome("deed", deed="2001", folder=folder)) as dl_mock, \
+             mock.patch.object(self.runner, "_handle_deed", return_value=False) as handle_mock:
+            self.runner.run()
+            self.assertEqual(find_row.call_count, 1)
+            self.assertEqual(find_row.call_args[0][1]["volume_no"], "39")
+            self.assertEqual(dl_mock.call_args.kwargs.get("target_deed"), "2001")
+            handle_mock.assert_called_once()
+
+        # When not found inside ONLY_VOLUMES=39, fails without falling back to volume 40
+        with mock.patch.object(self.runner, "ONLY_VOLUMES", ["39"]), \
+             mock.patch.dict(os.environ, {"DEED_NO": "2001"}), \
+             mock.patch.object(self.runner, "prepare_worklist", return_value=records), \
+             mock.patch.object(self.runner, "thana"), \
+             mock.patch.object(self.runner, "launch_or_attach", return_value=(mock.MagicMock(), mock.MagicMock())), \
+             mock.patch.object(self.runner, "login", return_value=True), \
+             mock.patch.object(self.runner, "find_worklist_row", return_value=(mock.MagicMock(), ["5", "Purnea Sadar", "1977", "39", "1"])) as find_row, \
+             mock.patch.object(self.runner, "process_volume", return_value=self.deed.Outcome("ready")), \
+             mock.patch.object(self.runner, "download_next", return_value=self.deed.Outcome("empty")), \
+             mock.patch.object(self.runner, "_handle_deed") as handle_mock:
+            with self.assertRaises(StopRun):
+                self.runner.run()
+            self.assertTrue(all(c.args[1]["volume_no"] == "39" for c in find_row.call_args_list))
             handle_mock.assert_not_called()
 
     def test_empty_deed_no_uses_normal_worklist_flow(self):

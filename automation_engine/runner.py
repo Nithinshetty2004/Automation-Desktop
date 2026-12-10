@@ -517,7 +517,7 @@ def run():
     state = State(OUT_DIR / "state.json")
     records = prepare_worklist()
     thana.load()
-    if ONLY_VOLUMES and target_deed_no is None:
+    if ONLY_VOLUMES:
         records = [r for r in records if _wanted(r)]
         log(f"ONLY_VOLUMES={','.join(ONLY_VOLUMES)}: {len(records)} worklist record(s) selected")
         if not records:
@@ -551,12 +551,6 @@ def run():
                     return_to_list(page)
                 except Exception as exc:
                     log(f"Could not return to worklist immediately after specific deed: {exc!r}")
-                if ONLY_VOLUMES:
-                    records = [r for r in records if _wanted(r)]
-                    log(f"ONLY_VOLUMES={','.join(ONLY_VOLUMES)}: {len(records)} worklist record(s) selected")
-                    if not records:
-                        log("ONLY_VOLUMES matched no worklist record; stopping.")
-                        return
 
             for record in records:
                 sig = volume_signature(

@@ -222,8 +222,10 @@ def ensure_extracted(folder):
                     log(f"Extraction saved in the deed folder: {target}")
                     return target
             else:
-                tail = "\n".join((result.stdout + result.stderr).strip().splitlines()[-3:])
-                last_error = f"exit code {result.returncode}: {tail}"
+                lines = (result.stdout + "\n" + result.stderr).strip().splitlines()
+                reasons = [l.strip() for l in lines if l.startswith(("Error:", "WARNING:"))]
+                reason = " | ".join(reasons) or "\n".join(lines[-3:])
+                last_error = f"exit code {result.returncode}: {reason}"
         finally:
             lock_file.unlink(missing_ok=True)
         log(f"Extraction attempt {attempt} failed: {last_error}")
