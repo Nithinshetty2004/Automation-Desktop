@@ -46,6 +46,8 @@ class State:
         if not isinstance(self.data.get("volumes_done"), list):
             self.data["volumes_done"] = []
         self._attempted = set()
+        self._deferred_extraction_failed: list[str] = []
+        self._final_pass_tried: set[str] = set()
 
     def _load(self):
         """Saved state, or {} when the file is missing or empty. An unreadable file is set aside and ignored."""
@@ -95,6 +97,39 @@ class State:
             "at": _now(),
         }
         self._save()
+
+    def is_extraction_failed(self, sig, deed_no):
+        """True when the deed's last recorded status is extraction_failed."""
+        entry = self.data["deeds"].get(self._key(sig, deed_no))
+        return bool(isinstance(entry, dict) and entry.get("status") == "extraction_failed")
+
+    def mark_extraction_failed(self, sig, deed_no, detail=None):
+        """Mark an extraction failure on a downloaded PDF and queue it to process at last (once per run)."""
+        key = self._key(sig, deed_no)
+        self.mark(sig, deed_no, "extraction_failed", detail)
+        if key not in self._final_pass_tried and key not in self._deferred_extraction_failed:
+            self._deferred_extraction_failed.append(key)
+
+    def has_deferred_extraction_failed(self, sig):
+        prefix = f"{sig}#"
+        return any(k.startswith(prefix) for k in self._deferred_extraction_failed)
+
+    def release_deferred_extraction_failed(self, sig):
+        """Release deferred extraction_failed deeds for `sig` so they can be processed last once."""
+        prefix = f"{sig}#"
+        released = []
+        remaining = []
+        for key in self._deferred_extraction_failed:
+            if key.startswith(prefix):
+                entry = self.data["deeds"].get(key, {})
+                if entry.get("attempts", 0) < MAX_DEED_ATTEMPTS:
+                    self._attempted.discard(key)
+                    self._final_pass_tried.add(key)
+                    released.append(key.partition("#")[2])
+            else:
+                remaining.append(key)
+        self._deferred_extraction_failed = remaining
+        return released
 
     def release_in_progress(self):
         """After a session loss: flag interrupted deeds and let them be retried in this run."""

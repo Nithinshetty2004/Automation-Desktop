@@ -20,6 +20,11 @@ def main(argv: list[str] | None = None) -> int:
 
         return run_worker()
 
+    if "--batch-worker" in args:
+        from app.workers.batch_worker import run_batch_worker
+
+        return run_batch_worker()
+
     if "--processor" in args:
         from app.workers.processor import run_processor
 

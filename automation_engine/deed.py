@@ -9,6 +9,7 @@ from playwright.sync_api import TimeoutError as PWTimeout
 
 from .config import OUT_DIR
 from .session import SessionLost, session_lost
+from .state import volume_signature
 from .util import log
 
 
@@ -102,6 +103,7 @@ class Outcome:
     folder: Path = None
     reason: str = ""
     labels: list = field(default_factory=list)
+    reused_pdf: bool = False
 
 
 def _fetch_with_retry(page):
@@ -313,8 +315,155 @@ def process_volume(page, row):
     return Outcome("ready")
 
 
+def _same_deed_no(a, b) -> bool:
+    sa = str(a or "").strip()
+    sb = str(b or "").strip()
+    if not sa or not sb:
+        return False
+    if sa == sb:
+        return True
+    if sa.isdigit() and sb.isdigit():
+        return int(sa) == int(sb)
+    return False
+
+
+def _is_valid_pdf(pdf_path: Path) -> bool:
+    try:
+        if not pdf_path.is_file() or pdf_path.stat().st_size <= 0:
+            return False
+        with pdf_path.open("rb") as fh:
+            return fh.read(4) == b"%PDF"
+    except OSError:
+        return False
+
+
+def _folder_pdf_path(folder: Path, meta: dict | None = None) -> Path | None:
+    folder = Path(folder)
+    if isinstance(meta, dict):
+        vol_id = str(meta.get("volume_id") or "").strip()
+        doct_no = str(meta.get("doct_no") or "").strip()
+        year = str(meta.get("presentation_year") or "").strip()
+        if vol_id and doct_no and year:
+            expected = folder / f"{vol_id}_{doct_no}_{year}.pdf"
+            if _is_valid_pdf(expected):
+                return expected
+    for candidate in sorted(folder.glob("*.pdf")):
+        if "_unrepaired" in candidate.stem.lower():
+            continue
+        if _is_valid_pdf(candidate):
+            return candidate
+    return None
+
+
+def has_valid_pdf(folder: Path) -> bool:
+    return _folder_pdf_path(Path(folder)) is not None
+
+
+def _meta_matches_signature(meta: dict, sig: str) -> bool:
+    if not sig:
+        return True
+    row = meta.get("list_row")
+    if isinstance(row, list) and len(row) >= 5:
+        return volume_signature(row[1], row[2], row[3], row[4]) == sig
+    sig_parts = sig.split("|")
+    if len(sig_parts) == 4:
+        vol_id = str(meta.get("volume_id") or "").strip()
+        if vol_id and vol_id == sig_parts[2].strip():
+            return True
+    return False
+
+
+def find_existing_deed(out_dir: Path, sig: str, deed_no: str) -> tuple[Path, Path] | None:
+    """Return (folder, pdf_path) when a valid PDF for `(sig, deed_no)` already exists locally."""
+    out_dir = Path(out_dir)
+    if not out_dir.is_dir():
+        return None
+    for folder in sorted(out_dir.glob("deed_*")):
+        if not folder.is_dir():
+            continue
+        meta_path = folder / "meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        if not _same_deed_no(meta.get("doct_no"), deed_no):
+            continue
+        if not _meta_matches_signature(meta, sig):
+            continue
+        pdf_path = _folder_pdf_path(folder, meta)
+        if pdf_path is not None:
+            return folder, pdf_path
+    return None
+
+
+def _sync_reused_meta(folder: Path, row_cells, status: str) -> None:
+    meta_path = Path(folder) / "meta.json"
+    if not meta_path.is_file():
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            return
+        changed = False
+        if meta.get("list_status") != status:
+            meta["list_status"] = status
+            changed = True
+        if row_cells and not meta.get("list_row"):
+            meta["list_row"] = row_cells
+            changed = True
+        if not meta.get("pdf_saved"):
+            meta["pdf_saved"] = True
+            changed = True
+        if changed:
+            meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def open_deed_form(page, deed_label: str) -> None:
+    """Open the deed metadata form on Search Index without re-downloading/overwriting the PDF."""
+    try:
+        if page.locator("#addVolumeBtn").is_visible():
+            return
+    except Exception:
+        pass
+    page.locator("#deed_no").click(timeout=ITEM_TIMEOUT_MS)
+    item = page.locator(
+        "#deed_suggestions li.list-group-item:visible",
+        has_text=re.compile(rf"^\s*{re.escape(str(deed_label))}\s*$"),
+    )
+    item.wait_for(state="visible", timeout=ITEM_TIMEOUT_MS)
+    _select_deed(page, item, str(deed_label))
+    _fetch_with_retry(page)
+
+
+def _is_extraction_failed_state(state, sig: str, deed_label: str) -> bool:
+    checker = getattr(state, "is_extraction_failed", None)
+    if callable(checker):
+        try:
+            res = checker(sig, deed_label)
+            if isinstance(res, bool):
+                return res
+        except Exception:
+            pass
+    data = getattr(state, "data", None)
+    if isinstance(data, dict):
+        deeds = data.get("deeds", {})
+        if isinstance(deeds, dict):
+            entry = deeds.get(f"{sig}#{deed_label}")
+            return isinstance(entry, dict) and entry.get("status") == "extraction_failed"
+    return False
+
+
 def download_next(page, row_cells, state, sig, status, target_deed=None):
     """Load the list for `status`, pick the lowest deed not tried yet (or `target_deed`) and save its PDF.
+
+    Already-downloaded local PDFs are reused without re-downloading from the portal.
+    Deeds previously marked as `extraction_failed` are deferred after normal deeds.
 
     Outcome kinds: deed, empty, all_tried, failed.
     """
@@ -339,13 +488,29 @@ def download_next(page, row_cells, state, sig, status, target_deed=None):
             log(f"Target deed {deed_label} ({STATUS_NAME[status]}) was already tried")
             return Outcome("all_tried", labels=[deed_label], reason=f"deed {deed_label} already tried")
     else:
-        deed_label = next((d for d in result.deeds if not state.tried(sig, d)), None)
-        if deed_label is None:
+        untried = [d for d in result.deeds if not state.tried(sig, d)]
+        if not untried:
             log(f"Every {STATUS_NAME[status]} deed in this volume was already tried")
             return Outcome("all_tried", labels=result.deeds, reason="deeds remain but were already tried")
+        normal = [d for d in untried if not _is_extraction_failed_state(state, sig, d)]
+        deferred = [d for d in untried if _is_extraction_failed_state(state, sig, d)]
+        if not normal and deferred:
+            log(
+                f"{STATUS_NAME[status]} list: only extraction_failed deed(s) remain ({deferred}); "
+                "processing them at last"
+            )
+        deed_label = (normal + deferred)[0]
 
     log(f"Next deed: {deed_label} ({STATUS_NAME[status]})")
     state.mark(sig, deed_label, "in_progress")
+
+    existing = find_existing_deed(OUT_DIR, sig, deed_label)
+    if existing is not None:
+        existing_folder, existing_pdf = existing
+        _sync_reused_meta(existing_folder, row_cells, status)
+        log(f"Deed {deed_label}: PDF already present locally ({existing_pdf}); skipping PDF download")
+        return Outcome("deed", deed=deed_label, folder=existing_folder, reused_pdf=True)
+
     try:
         page.locator("#deed_no").click(timeout=ITEM_TIMEOUT_MS)
         item = page.locator(
@@ -354,7 +519,7 @@ def download_next(page, row_cells, state, sig, status, target_deed=None):
         )
         item.wait_for(state="visible", timeout=ITEM_TIMEOUT_MS)
         folder = _download_selected(page, item, row_cells, status)
-        return Outcome("deed", deed=deed_label, folder=folder)
+        return Outcome("deed", deed=deed_label, folder=folder, reused_pdf=False)
     except SessionLost:
         raise
     except PWTimeout as exc:

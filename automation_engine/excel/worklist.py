@@ -80,14 +80,75 @@ def _num_key(text):
     return (1, 0, text.casefold())
 
 
+def _desc_num_key(text):
+    """Numeric values sort descending (1990 before 1989); non-numeric values sort after as text."""
+    text = str(text).strip()
+    if text.isdigit():
+        return (0, -int(text), "")
+    return (1, 0, text.casefold())
+
+
 def sort_key(record):
-    """Volume no. ascending, then volume year ascending, then office, then book no."""
+    """Volume year descending, then volume no. ascending, then office, then book no."""
     return (
+        _desc_num_key(record["volume_year"]),
         _num_key(record["volume_no"]),
-        _num_key(record["volume_year"]),
         record["registration_office"].casefold(),
         _num_key(record["book_no"]),
     )
+
+
+def _norm_digits(value):
+    text = str(value or "").strip()
+    return str(int(text)) if text.isdigit() else text
+
+
+def parse_digit_filter(env_key, raw_value=None):
+    """Parse a comma-separated digits-only env filter (e.g. ONLY_VOLUMES / ONLY_YEAR)."""
+    raw = os.getenv(env_key, "") if raw_value is None else str(raw_value)
+    items = [s.strip() for s in raw.split(",") if s.strip()]
+    bad = [s for s in items if not s.isdigit()]
+    if bad:
+        raise WorklistError(f"{env_key} must contain numbers separated by commas. Bad values: {bad}")
+    return [str(int(s)) for s in items]
+
+
+def filter_worklist_records(records, only_volumes=None, only_years=None):
+    """Filter sorted worklist records using ONLY_VOLUMES and ONLY_YEAR rules.
+
+    - Year descending, Volume ascending is always preserved.
+    - Volume set + ONLY_YEAR set: match strictly on both volume and year.
+    - Volume set + ONLY_YEAR unset: select only the most recent year for each matching volume.
+    - Volume unset + ONLY_YEAR set: filter to matching year(s), ordered by Year DESC, Volume ASC.
+    """
+    vols = {_norm_digits(v) for v in (only_volumes or ()) if str(v).strip()}
+    years = {_norm_digits(y) for y in (only_years or ()) if str(y).strip()}
+    ordered = sorted(records, key=sort_key)
+
+    if vols and years:
+        return [
+            r for r in ordered
+            if _norm_digits(r["volume_no"]) in vols and _norm_digits(r["volume_year"]) in years
+        ]
+
+    if vols and not years:
+        matching = [r for r in ordered if _norm_digits(r["volume_no"]) in vols]
+        latest_year_by_vol = {}
+        for r in matching:
+            vol_key = _norm_digits(r["volume_no"])
+            year_key = _num_key(r["volume_year"])
+            cur = latest_year_by_vol.get(vol_key)
+            if cur is None or year_key > cur:
+                latest_year_by_vol[vol_key] = year_key
+        return [
+            r for r in matching
+            if _num_key(r["volume_year"]) == latest_year_by_vol.get(_norm_digits(r["volume_no"]))
+        ]
+
+    if years:
+        return [r for r in ordered if _norm_digits(r["volume_year"]) in years]
+
+    return ordered
 
 
 def _map_columns(headers):
@@ -247,10 +308,24 @@ def save_worklist_json(records, json_path=None):
 
 
 def prepare_worklist(file_path=None, sheet_name=None, json_path=None):
-    """Load, sort (volume no., then year), save the JSON copy, and return the records."""
+    """Load, sort (year desc, then volume no. asc), save the JSON copy, and return the records."""
     records = load_worklist(file_path, sheet_name)
     save_worklist_json(records, json_path)
     return records
+
+
+def prepare_filtered_worklist(
+    file_path=None,
+    sheet_name=None,
+    json_path=None,
+    only_volumes=None,
+    only_years=None,
+):
+    """Load, sort (year desc, volume asc), save worklist.json, and apply ONLY_VOLUMES / ONLY_YEAR."""
+    records = prepare_worklist(file_path=file_path, sheet_name=sheet_name, json_path=json_path)
+    vols = parse_digit_filter("ONLY_VOLUMES") if only_volumes is None else list(only_volumes)
+    years = parse_digit_filter("ONLY_YEAR") if only_years is None else list(only_years)
+    return filter_worklist_records(records, only_volumes=vols, only_years=years)
 
 
 if __name__ == "__main__":

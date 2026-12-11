@@ -106,6 +106,12 @@ def worker_command() -> list[str]:
     return [sys.executable, "-m", "app.main", "--worker"]
 
 
+def batch_worker_command() -> list[str]:
+    if is_frozen():
+        return [str(exe_path()), "--batch-worker"]
+    return [sys.executable, "-m", "app.main", "--batch-worker"]
+
+
 def processor_command(*extra_args: str) -> list[str]:
     if is_frozen():
         return [str(exe_path()), "--processor", *extra_args]

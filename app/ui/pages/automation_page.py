@@ -4,8 +4,8 @@ import time
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QScrollArea,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
+    QScrollArea, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ...core.controller import RunState
@@ -128,6 +128,58 @@ class AutomationPage(QWidget):
         cl.addLayout(btn_row)
         root.addWidget(ctrl_card)
 
+        # Batch Execution Card (isolated 3-stage pipeline with its own controls)
+        batch_card = QFrame(objectName="card")
+        bl = QVBoxLayout(batch_card)
+        bl.setContentsMargins(18, 16, 18, 16)
+        bl.setSpacing(10)
+        bh = QHBoxLayout()
+        bh.addWidget(
+            SectionHeader(
+                "Batch Execution",
+                "3-stage pipeline: Download PDFs -> Gemini Batch API (Explicit Cache) -> Enrich JSON & Fill Forms",
+            ),
+            1,
+        )
+        self.batch_status_badge = StatusBadge("Stopped", "neutral")
+        bh.addWidget(self.batch_status_badge)
+        bl.addLayout(bh)
+
+        batch_input_row = QHBoxLayout()
+        batch_input_row.setSpacing(10)
+        batch_input_row.addWidget(QLabel("Number of Deeds (optional):", objectName="key"))
+        self.batch_deeds_input = QLineEdit()
+        self.batch_deeds_input.setPlaceholderText("Leave empty for .env defaults (all configured deeds)")
+        self.batch_deeds_input.setMinimumWidth(340)
+        self.batch_deeds_input.setMaximumWidth(400)
+        batch_input_row.addWidget(self.batch_deeds_input, 1)
+        batch_input_row.addStretch(1)
+        bl.addLayout(batch_input_row)
+
+        batch_btn_row = QHBoxLayout()
+        batch_btn_row.setSpacing(8)
+        self.btn_batch_start = ActionButton("Start Batch", "primary", "automation", parent=self)
+        self.btn_batch_graceful_stop = ActionButton("Graceful Stop", "secondary", parent=self)
+        self.btn_batch_graceful_stop.setToolTip("Graceful stop is enabled only while Batch Stage 3 form filling is active.")
+        self.btn_batch_continue = ActionButton("Continue (I submitted)", "accent", "check", parent=self)
+        self.btn_batch_continue.hide()
+        self.btn_batch_stop = ActionButton("Stop Batch", "danger", "alert", parent=self)
+        batch_btn_row.addWidget(self.btn_batch_start)
+        batch_btn_row.addWidget(self.btn_batch_graceful_stop)
+        batch_btn_row.addWidget(self.btn_batch_continue)
+        batch_btn_row.addStretch(1)
+        batch_btn_row.addWidget(self.btn_batch_stop)
+        bl.addLayout(batch_btn_row)
+
+        self.batch_error_lbl = QLabel("", objectName="error")
+        self.batch_error_lbl.hide()
+        bl.addWidget(self.batch_error_lbl)
+
+        self.batch_env_summary = QLabel("", objectName="muted")
+        self.batch_env_summary.setWordWrap(True)
+        bl.addWidget(self.batch_env_summary)
+        root.addWidget(batch_card)
+
         # Processing Configuration Summary Card
         cfg_card = QFrame(objectName="card")
         cfl = QVBoxLayout(cfg_card)
@@ -149,8 +201,10 @@ class AutomationPage(QWidget):
             ("deed_no", "Configured DEED_NO"),
             ("continue_after", "Continue after deed"),
             ("only_volumes", "ONLY_VOLUMES"),
+            ("only_year", "ONLY_YEAR"),
             ("list_order", "LIST_ORDER"),
             ("max_deeds", "MAX_DEEDS"),
+            ("max_volumes", "MAX_VOLUMES"),
             ("auto_submit", "AUTO_SUBMIT"),
             ("on_failure", "ON_VOLUME_FAILURE"),
         ]
@@ -205,6 +259,11 @@ class AutomationPage(QWidget):
         self.btn_restart.clicked.connect(self._restart)
         self.btn_continue.clicked.connect(self._continue)
         self.btn_force.clicked.connect(self._force)
+        self.btn_batch_start.clicked.connect(self._start_batch)
+        self.btn_batch_graceful_stop.clicked.connect(self._stop)
+        self.btn_batch_continue.clicked.connect(self._continue)
+        self.btn_batch_stop.clicked.connect(self._force_batch)
+        self.batch_deeds_input.textChanged.connect(lambda _t: self._validate_batch_input(quiet=True))
 
     def _guard(self, fn):
         try:
@@ -213,11 +272,47 @@ class AutomationPage(QWidget):
             QMessageBox.warning(self, APP_NAME, str(exc))
         self.on_change()
 
+    def _validate_batch_input(self, quiet: bool = False) -> tuple[bool, int | None]:
+        raw = self.batch_deeds_input.text().strip()
+        if not raw:
+            self.batch_error_lbl.hide()
+            return True, None
+        if not raw.isdigit() or int(raw) < 1:
+            msg = "Number of Deeds must be a positive whole number (or leave empty for .env defaults)."
+            if not quiet:
+                self.batch_error_lbl.setText(msg)
+                self.batch_error_lbl.show()
+            return False, None
+        self.batch_error_lbl.hide()
+        return True, int(raw)
+
     def _start(self):
         if not self.ctl.paths.system_id:
             if not confirm_action(self, APP_NAME, "SYSTEM_ID is not set in .env. Start anyway?"):
                 return
         self._guard(self.ctl.start)
+
+    def _start_batch(self):
+        ok, target_deeds = self._validate_batch_input(quiet=False)
+        if not ok:
+            QMessageBox.warning(self, APP_NAME, self.batch_error_lbl.text())
+            return
+        if not self.ctl.paths.system_id:
+            if not confirm_action(self, APP_NAME, "SYSTEM_ID is not set in .env. Start Batch anyway?"):
+                return
+        self._guard(lambda: self.ctl.start_batch(target_deeds=target_deeds))
+
+    def _force_batch(self):
+        if confirm_action(
+            self,
+            f"{APP_NAME} - Stop Batch Confirmation",
+            "Stop Batch terminates the running Batch worker immediately.",
+            "Chrome stays open, and any deeds not yet filled will remain pending for a future run.\n\nStop Batch now?",
+            confirm_danger=True,
+        ):
+            if self.safe_restart is not None:
+                self.safe_restart.note_user_stop()
+            self._guard(self.ctl.force_stop)
 
     def _stop(self):
         snap = self.ctl.snapshot()
@@ -268,12 +363,35 @@ class AutomationPage(QWidget):
         restart_blocking = restart_status is not None and restart_status.phase in (
             RestartPhase.WAITING_MANUAL, RestartPhase.STOPPING, RestartPhase.TIMED_OUT, RestartPhase.APPLYING,
         )
+        is_batch = running and getattr(snap, "execution_kind", "sync") == "batch"
+        is_sync = running and not is_batch
+        batch_stage = getattr(snap, "batch_stage", "") or ""
+        is_batch_filling = is_batch and ("Filling Forms" in batch_stage or "Stage 3B" in batch_stage)
+
+        # Standard synchronous Execution Control (isolated from Batch controls)
         self.btn_start.setEnabled((not running) and (not restart_blocking))
-        self.btn_stop.setEnabled(running and snap.state != RunState.WAITING_MANUAL)
-        self.btn_stop.setText("Cancel Stop" if snap.stop_requested else "Graceful Stop")
-        self.btn_restart.setEnabled(running and (not restart_blocking))
-        self.btn_continue.setVisible(snap.state == RunState.WAITING_MANUAL)
-        self.btn_force.setEnabled(running)
+        self.btn_stop.setEnabled(is_sync and snap.state != RunState.WAITING_MANUAL)
+        self.btn_stop.setText("Cancel Stop" if (is_sync and snap.stop_requested) else "Graceful Stop")
+        self.btn_restart.setEnabled(is_sync and (not restart_blocking))
+        self.btn_continue.setVisible(is_sync and snap.state == RunState.WAITING_MANUAL)
+        self.btn_force.setEnabled(is_sync)
+
+        # Dedicated Batch Execution controls (Graceful Stop enabled ONLY while filling)
+        self.batch_deeds_input.setEnabled((not running) and (not restart_blocking))
+        self.btn_batch_start.setEnabled((not running) and (not restart_blocking))
+        self.btn_batch_graceful_stop.setEnabled(
+            is_batch_filling and snap.state != RunState.WAITING_MANUAL
+        )
+        self.btn_batch_graceful_stop.setText(
+            "Cancel Stop" if (is_batch and snap.stop_requested) else "Graceful Stop"
+        )
+        self.btn_batch_continue.setVisible(is_batch and snap.state == RunState.WAITING_MANUAL)
+        self.btn_batch_stop.setEnabled(is_batch)
+        if is_batch:
+            batch_label = batch_stage or label
+            self.batch_status_badge.set_status(batch_label, _STATE_TONE.get(snap.state.value, "info"))
+        else:
+            self.batch_status_badge.set_status("Stopped", "neutral")
 
         vals = self.env_service.load().values if self.env_service else {}
         deed_no = (vals.get("DEED_NO") or "").strip()
@@ -281,10 +399,19 @@ class AutomationPage(QWidget):
         self.cfg_fields["deed_no"].setText(deed_no or "(unset)")
         self.cfg_fields["continue_after"].setText(vals.get("CONTINUE_AFTER_DEED") or "false")
         self.cfg_fields["only_volumes"].setText(vals.get("ONLY_VOLUMES") or "(all)")
+        self.cfg_fields["only_year"].setText(vals.get("ONLY_YEAR") or "(latest/all)")
         self.cfg_fields["list_order"].setText(vals.get("LIST_ORDER") or "P,I")
         self.cfg_fields["max_deeds"].setText(vals.get("MAX_DEEDS") or "default")
+        self.cfg_fields["max_volumes"].setText(vals.get("MAX_VOLUMES") or "0")
         self.cfg_fields["auto_submit"].setText(vals.get("AUTO_SUBMIT") or "false")
         self.cfg_fields["on_failure"].setText(vals.get("ON_VOLUME_FAILURE") or "stop")
+        self.batch_env_summary.setText(
+            f".env defaults -> ONLY_VOLUMES: {vals.get('ONLY_VOLUMES') or '(all)'} | "
+            f"ONLY_YEAR: {vals.get('ONLY_YEAR') or '(latest per volume)'} | "
+            f"MAX_VOLUMES: {vals.get('MAX_VOLUMES') or '0 (all)'} | "
+            f"MAX_DEEDS: {vals.get('MAX_DEEDS') or '0 (all)'} | "
+            f"GEMINI_MODEL: {vals.get('GEMINI_MODEL') or 'default'}"
+        )
 
         if self.isVisible() and (time.monotonic() - self._last_hist_refresh) >= 6.0:
             self._last_hist_refresh = time.monotonic()

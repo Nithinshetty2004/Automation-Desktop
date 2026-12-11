@@ -11,7 +11,7 @@ from .excel import thana
 from .excel.worklist import prepare_worklist
 from .browser import launch_or_attach
 from .config import OUT_DIR
-from .deed import STATUS_NAME, download_next, process_volume, reload_list
+from .deed import STATUS_NAME, download_next, has_valid_pdf, open_deed_form, process_volume, reload_list
 from .extract import ExtractionError, ensure_extracted
 from .fill import SubmitUnconfirmed, fill_all, submit_deed
 from .login import login
@@ -225,6 +225,9 @@ def _handle_deed(page, state, sig, out, list_status):
         pages = f"{values['page_from']}-{values['page_to']}"
         save_page_range(folder, meta, values["page_from"], values["page_to"])
         state.set_pages(sig, deed, values["page_from"], values["page_to"])
+        if getattr(out, "reused_pdf", False):
+            log(f"Deed {deed}: opening portal form to fill using existing local PDF")
+            open_deed_form(page, deed)
         shift_notes = []
         def on_conflict(tried_from, tried_to):
             nonlocal pages
@@ -266,9 +269,14 @@ def _handle_deed(page, state, sig, out, list_status):
         outcome = "interrupted (stop or session lost)"
         raise
     except (ExtractionError, ValueError) as exc:
-        log(f"Deed {deed} needs review: {exc}")
-        state.mark(sig, deed, "needs_review", str(exc)[:300])
-        outcome = f"needs_review ({str(exc)[:80]})"
+        if has_valid_pdf(folder):
+            log(f"Deed {deed} extraction failed (PDF already downloaded); marked extraction_failed to process at last: {exc}")
+            state.mark_extraction_failed(sig, deed, str(exc)[:300])
+            outcome = f"extraction_failed ({str(exc)[:80]})"
+        else:
+            log(f"Deed {deed} needs review: {exc}")
+            state.mark(sig, deed, "needs_review", str(exc)[:300])
+            outcome = f"needs_review ({str(exc)[:80]})"
     except Exception as exc:
         if session_lost(page):
             outcome = "interrupted (session lost)"
@@ -295,6 +303,8 @@ def run_volume(page, state, record, sig, counters):
     if out.kind != "ready":
         raise VolumeRetry(out.reason)
     state.mark_volume(sig, "in_progress")
+    last_status_for_deed = {}
+    remaining_all_tried = []
 
     for status in LIST_ORDER:
         while True:
@@ -310,6 +320,10 @@ def run_volume(page, state, record, sig, counters):
                 log(f"{STATUS_NAME[status]} list is empty, moving on")
                 break
             if out.kind == "all_tried":
+                if state.has_deferred_extraction_failed(sig):
+                    log(f"{STATUS_NAME[status]} list: deferring extraction_failed deed(s) until end of volume")
+                    remaining_all_tried.append((status, out.labels))
+                    break
                 return _park(state, sig, f"{STATUS_NAME[status]} deeds remain but were already tried or parked: {out.labels}")
             if out.kind == "failed":
                 if out.deed is None:
@@ -320,12 +334,56 @@ def run_volume(page, state, record, sig, counters):
                 cells = _ensure_search_index(page, record, cells)
                 continue
 
+            last_status_for_deed[out.deed] = status
             set_context(deed=out.deed)
             failed = _handle_deed(page, state, sig, out, status)
             counters.deeds += 1
             counters.note(failed)
             if not _on_search_index(page):
                 cells = _ensure_search_index(page, record, cells)
+
+    deferred_deeds = state.release_deferred_extraction_failed(sig)
+    if deferred_deeds:
+        log(f"Volume {sig}: processing {len(deferred_deeds)} extraction_failed deed(s) at last: {deferred_deeds}")
+        for def_deed in deferred_deeds:
+            control.check_stop()
+            if counters.deed_cap_reached():
+                log("Deed limit reached before finishing deferred extraction_failed deeds; volume paused.")
+                state.mark_volume(sig, "paused", "deed limit reached")
+                return
+            set_context(deed=def_deed)
+            pref = last_status_for_deed.get(def_deed)
+            statuses_to_try = (
+                (pref, *[s for s in LIST_ORDER if s != pref])
+                if pref in LIST_ORDER
+                else LIST_ORDER
+            )
+            def_out = None
+            used_status = statuses_to_try[0]
+            for st in statuses_to_try:
+                def_out = download_next(page, cells, state, sig, st, target_deed=def_deed)
+                used_status = st
+                if def_out.kind != "empty":
+                    break
+            if def_out is None or def_out.kind == "empty":
+                continue
+            if def_out.kind == "all_tried":
+                continue
+            if def_out.kind == "failed":
+                counters.deeds += 1
+                counters.note(True)
+                cells = _ensure_search_index(page, record, cells)
+                continue
+            failed = _handle_deed(page, state, sig, def_out, used_status)
+            counters.deeds += 1
+            counters.note(failed)
+            if not _on_search_index(page):
+                cells = _ensure_search_index(page, record, cells)
+
+    if remaining_all_tried and set(LIST_ORDER) != {"P", "I"}:
+        st, labels = remaining_all_tried[-1]
+        return _park(state, sig, f"{STATUS_NAME[st]} deeds remain but were already tried or parked: {labels}")
+
     set_context(deed="")
     if set(LIST_ORDER) != {"P", "I"}:
         log(f"Partial run (LIST_ORDER={','.join(LIST_ORDER)}): final check skipped, volume NOT marked completed")

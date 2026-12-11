@@ -13,7 +13,7 @@ from pathlib import Path
 import psutil
 
 from . import runstatus
-from .paths import Paths, runtime_working_dir, worker_command
+from .paths import Paths, batch_worker_command, runtime_working_dir, worker_command
 
 STOP_FLAG = "stop.flag"
 CONTINUE_FLAG = "continue.flag"
@@ -46,6 +46,8 @@ class Snapshot:
     last_time: str = ""
     deed_counts: dict = field(default_factory=dict)
     volume_counts: dict = field(default_factory=dict)
+    execution_kind: str = "sync"
+    batch_stage: str = ""
 
 
 def _locked(fn):
@@ -59,9 +61,10 @@ def _locked(fn):
 class Controller:
     """Starts, stops and watches the automation worker. No Qt: the UI polls it."""
 
-    def __init__(self, paths=None, command=None):
+    def __init__(self, paths=None, command=None, batch_command=None):
         self.paths = paths or Paths()
         self._command = command
+        self._batch_command = batch_command
         self._lock = threading.RLock()
         self._popen = None
         self._proc = None
@@ -176,6 +179,73 @@ class Controller:
         self._prune_logs()
 
     @_locked
+    def start_batch(self, target_deeds: int | None = None):
+        """Launch the modular 3-stage Batch Execution worker without modifying sync start()."""
+        if self._alive():
+            raise RuntimeError("The automation is already running.")
+        if target_deeds is not None and int(target_deeds) < 1:
+            raise ValueError("Number of deeds must be a positive integer.")
+
+        self._ctl.mkdir(parents=True, exist_ok=True)
+        self.paths.logs_dir.mkdir(parents=True, exist_ok=True)
+        self._clear_flags()
+        (self._ctl / PHASE_FILE).unlink(missing_ok=True)
+
+        run_id = uuid.uuid4().hex
+        deed_count = int(target_deeds) if target_deeds is not None else None
+        proc_mode = (
+            f"Batch Execution ({deed_count} deed(s))"
+            if deed_count is not None
+            else "Batch Execution (All .env deeds)"
+        )
+        log_file = self.paths.logs_dir / f"terminal_{time.strftime('%Y%m%d_%H%M%S')}.log"
+        env = {
+            **os.environ,
+            "AUTOMATION_HOME": str(self.paths.home),
+            "AUTOMATION_CONTROL_DIR": str(self._ctl),
+            "AUTOMATION_LOG_DIR": str(self.paths.logs_dir),
+            "AUTOMATION_RUN_ID": run_id,
+            "AUTOMATION_BATCH_DEEDS": str(deed_count) if deed_count is not None else "",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+        kwargs = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        command = self._batch_command or batch_worker_command()
+        working_dir = runtime_working_dir(self.paths.home)
+        with open(log_file, "ab") as out:
+            try:
+                self._popen = subprocess.Popen(
+                    command, cwd=working_dir, env=env,
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, **kwargs,
+                )
+            except FileNotFoundError as exc:
+                executable = Path(command[0])
+                raise FileNotFoundError(
+                    f"Could not start batch worker: executable={executable} "
+                    f"(exists={executable.is_file()}), working directory={working_dir} "
+                    f"(exists={working_dir.is_dir()}). {exc}"
+                ) from exc
+        self._proc = psutil.Process(self._popen.pid)
+        self._info = {
+            "pid": self._popen.pid,
+            "create_time": self._proc.create_time(),
+            "run_id": run_id,
+            "started_at": time.time(),
+            "log_file": str(log_file.relative_to(self.paths.home)),
+            "deed_no": "",
+            "processing_mode": proc_mode,
+            "execution_kind": "batch",
+        }
+        (self._ctl / WORKER_FILE).write_text(json.dumps(self._info), encoding="utf-8")
+        self._log_path, self._offset = log_file, 0
+        self._decoder.reset()
+        self.last_exit_code = None
+        self._prune_logs()
+
+    @_locked
     def stop(self):
         """Graceful: the worker finishes the current deed, then exits."""
         if self._alive():
@@ -277,9 +347,17 @@ class Controller:
         if state != RunState.STOPPED and (phase_mode or self._info.get("processing_mode")):
             proc_mode = phase_mode or self._info.get("processing_mode", "Normal Worklist")
             selected_deed = "" if proc_mode == "Normal Worklist" else self._info.get("deed_no", "")
+            exec_kind = (
+                "batch"
+                if (self._info.get("execution_kind") == "batch" or str(proc_mode).startswith("Batch"))
+                else "sync"
+            )
+            batch_stage = proc_mode if exec_kind == "batch" else ""
         else:
             selected_deed = env_deed
             proc_mode = f"Specific Deed: {env_deed}" if env_deed else "Normal Worklist"
+            exec_kind = "sync"
+            batch_stage = ""
 
         snap = Snapshot(
             state=state,
@@ -288,6 +366,8 @@ class Controller:
             system_id=self.paths.system_id,
             processing_mode=proc_mode,
             selected_deed=selected_deed,
+            execution_kind=exec_kind,
+            batch_stage=batch_stage,
         )
         if state != RunState.STOPPED:
             snap.pid = self._info.get("pid", 0)

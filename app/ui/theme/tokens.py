@@ -57,6 +57,7 @@ DEED_STATUS_STYLE: dict[str, tuple[str, str, str, str]] = {
     "submitted": ("Success", SUCCESS, SUCCESS_BG, SUCCESS_BORDER),
     "success": ("Success", SUCCESS, SUCCESS_BG, SUCCESS_BORDER),
     "needs_review": ("Needs Review", WARNING, WARNING_BG, WARNING_BORDER),
+    "extraction_failed": ("Extraction Failed", ERROR, ERROR_BG, ERROR_BORDER),
     "failed": ("Failed", ERROR, ERROR_BG, ERROR_BORDER),
     "error": ("Failed", ERROR, ERROR_BG, ERROR_BORDER),
     "in_progress": ("Processing", INFO, INFO_BG, INFO_BORDER),

@@ -146,6 +146,10 @@ KNOWN_SPECS: dict[str, FieldSpec] = {
         "ONLY_VOLUMES", FieldType.LIST, default="", allow_empty=True, digits_only=True,
         description="Comma-separated volume numbers (digits only, empty = all)",
     ),
+    "ONLY_YEAR": FieldSpec(
+        "ONLY_YEAR", FieldType.LIST, default="", allow_empty=True, digits_only=True,
+        description="Comma-separated volume year(s) to filter worklist (digits only, empty = latest/all)",
+    ),
     "DEED_NO": FieldSpec(
         "DEED_NO", FieldType.INT, default="", min_value=1, allow_empty=True,
         description="Optional single deed number to process instead of full worklist (empty = normal)",

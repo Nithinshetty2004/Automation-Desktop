@@ -198,7 +198,7 @@ def ensure_extracted(folder):
 
     for attempt in range(1, ATTEMPTS + 1):
         target.unlink(missing_ok=True)
-        log(f"Extracting {pdf.name} (attempt {attempt}/{ATTEMPTS})")
+        log(f"Extracting {pdf.name} (attempt {attempt}/{ATTEMPTS}, explicit prompt cache: MANDATORY)")
         try:
             crops_dir.mkdir(parents=True, exist_ok=True)
             lock_file.write_text(
@@ -213,6 +213,24 @@ def ensure_extracted(folder):
         except subprocess.TimeoutExpired:
             last_error = f"processor exceeded {TIMEOUT_S}s"
         else:
+            cache_lines = [
+                line.strip()
+                for line in (result.stdout or "").splitlines()
+                if any(
+                    tok in line
+                    for tok in (
+                        "Cache",
+                        "CACHE :",
+                        "Explicit cache",
+                        "Explicit prompt cache",
+                        "Prompt tokens",
+                        "Cached tokens",
+                    )
+                )
+            ]
+            for cache_line in cache_lines:
+                log(f"Extraction cache: {cache_line}")
+
             if result.returncode == 0 and target.exists():
                 try:
                     _check_file(target, meta)

@@ -18,6 +18,7 @@ READABLE_STATUS = {
     "submitted": "Success",
     "success": "Success",
     "needs_review": "Needs Review",
+    "extraction_failed": "Extraction Failed",
     "failed": "Failed",
     "error": "Failed",
     "in_progress": "Processing",
@@ -28,6 +29,7 @@ READABLE_STATUS = {
 STATUS_COLORS = {
     "Success": SUCCESS,
     "Needs Review": WARNING,
+    "Extraction Failed": ERROR,
     "Failed": ERROR,
     "Processing": INFO,
     "Pending": TEXT_SECONDARY,

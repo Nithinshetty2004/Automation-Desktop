@@ -224,6 +224,20 @@ def cache_key(model, prompt):
     return f"deed-{model}-{digest}"
 
 
+def validate_prompt_token_floor(client, model, prompt, min_tokens=1024):
+    """Count and report prompt tokens before Batch / explicit cache submission."""
+    try:
+        count = client.models.count_tokens(model=model, contents=prompt)
+        total = getattr(count, "total_tokens", None)
+        print(f"Prompt tokens  : {total}")
+        if total is not None and total < min_tokens:
+            print(f"WARNING: prompt has {total} tokens (< {min_tokens}); explicit cache may be rejected.")
+        return total
+    except Exception as exc:
+        print(f"Prompt token check skipped ({str(exc)[:150]})")
+        return None
+
+
 def get_or_create_cache(client, model, prompt, cache_hours=1.0):
     key = cache_key(model, prompt)
     ttl = f"{int(cache_hours * 3600)}s"
@@ -236,20 +250,15 @@ def get_or_create_cache(client, model, prompt, cache_hours=1.0):
                         name=cache.name,
                         config=types.UpdateCachedContentConfig(ttl=ttl),
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"Cache TTL refresh skipped for {cache.name} ({str(exc)[:120]})")
 
-                print(f"Cache reused: {cache.name}")
+                print(f"Explicit cache : REUSED {cache.name} (key={key}, ttl={ttl})")
                 return cache.name
-
     except Exception as e:
-        print(f"Could not list caches: {str(e)[:150]}")
+        print(f"Could not list caches ({str(e)[:150]}); creating new explicit cache")
 
-    try:
-        count = client.models.count_tokens(model=model, contents=prompt)
-        print(f"Prompt tokens: {count.total_tokens}")
-    except Exception:
-        pass
+    validate_prompt_token_floor(client, model, prompt)
 
     try:
         cache = client.caches.create(
@@ -260,14 +269,18 @@ def get_or_create_cache(client, model, prompt, cache_hours=1.0):
                 display_name=key,
             ),
         )
-
-        print(f"Cache created: {cache.name}")
-        return cache.name
-
     except Exception as e:
-        print(f"Cache not used ({str(e)[:200]})")
-        print("Continuing without explicit cache.")
-        return None
+        raise RuntimeError(
+            f"Explicit prompt cache is mandatory and could not be created for model {model}: {e}"
+        ) from e
+
+    if not getattr(cache, "name", None):
+        raise RuntimeError(
+            f"Explicit prompt cache is mandatory, but Gemini cache creation returned no cache name for model {model}."
+        )
+
+    print(f"Explicit cache : CREATED {cache.name} (key={key}, ttl={ttl})")
+    return cache.name
 
 
 def delete_cache(client, cache_name):
@@ -307,17 +320,23 @@ def build_config(prompt, cache_name, model, level):
     return types.GenerateContentConfig(**kwargs)
 
 
-def call_model(client, model, prompt, contents, cache_name=None):
+def call_model(client, model, prompt, contents, cache_name=None, cache_hours=CACHE_HOURS):
     """Return (response, thinking level used)."""
+    if not model.startswith("gemini-4-") and not cache_name:
+        raise RuntimeError(
+            f"Explicit prompt cache is mandatory for model {model}; refusing uncached call."
+        )
+
     chain = thinking_chain(model)
     last_error = None
+    recreated_cache = False
 
     for level in chain:
         config = build_config(prompt, cache_name, model, level)
 
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
-                print(f"API attempt {attempt}/{MAX_ATTEMPTS} (thinking={level})")
+                print(f"API attempt {attempt}/{MAX_ATTEMPTS} (thinking={level}, explicit_cache={cache_name or 'implicit-gemini4'})")
 
                 response = client.models.generate_content(
                     model=model,
@@ -333,10 +352,16 @@ def call_model(client, model, prompt, contents, cache_name=None):
 
                 print(f"API attempt failed: {e}")
 
-                # The cache expired or was deleted: retry once without it.
+                # Explicit cache is mandatory: if expired/evicted, recreate it instead of falling back uncached.
                 if cache_name and "cachedcontent" in message.replace(" ", ""):
-                    print("Cache unavailable, retrying without it.")
-                    return call_model(client, model, prompt, contents, None)
+                    if not recreated_cache:
+                        recreated_cache = True
+                        print("Explicit cache unavailable; recreating mandatory explicit cache.")
+                        cache_name = get_or_create_cache(client, model, prompt, cache_hours)
+                        return call_model(client, model, prompt, contents, cache_name, cache_hours=cache_hours)
+                    raise RuntimeError(
+                        f"Explicit prompt cache is mandatory and failed after refresh: {e}"
+                    ) from e
 
                 # This model rejected the thinking level: try the next one.
                 if "thinking" in message:
@@ -688,8 +713,8 @@ def save_json(path, data):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def append_usage_csv(output_dir, model, pdf_name, usage, cost, elapsed):
-    usage_csv = output_dir / f"{model}_usage.csv"
+def append_usage_csv(output_dir, model, pdf_name, usage, cost, elapsed, suffix=""):
+    usage_csv = output_dir / f"{model}_usage{suffix}.csv"
     is_new = not usage_csv.exists() or usage_csv.stat().st_size == 0
     cost = cost or {}
 
@@ -709,7 +734,7 @@ def append_usage_csv(output_dir, model, pdf_name, usage, cost, elapsed):
             usage["output_tokens"], usage["thinking_tokens"],
             usage["total_tokens"],
             cost.get("total_usd", ""), cost.get("total_inr", ""),
-            round(elapsed, 2),
+            round(elapsed, 2) if elapsed is not None else "",
         ])
 
     return usage_csv
@@ -719,12 +744,20 @@ def append_usage_csv(output_dir, model, pdf_name, usage, cost, elapsed):
 # PROCESS ONE PDF
 # ============================================================
 
-def process_pdf(client, pdf_path, model, output_dir, cache_name):
+def process_pdf(client, pdf_path, model, output_dir, cache_name, cache_hours=CACHE_HOURS):
     pdf_path = Path(pdf_path)
 
     print("\n" + "=" * 70)
     print(f"PDF   : {pdf_path.name}")
     print(f"MODEL : {model}")
+    if model.startswith("gemini-4-"):
+        print("CACHE : Mandatory Implicit Caching (gemini-4 model)")
+    else:
+        if not cache_name:
+            raise RuntimeError(
+                f"Explicit prompt cache is mandatory for {model}; cannot process {pdf_path.name} without a cache."
+            )
+        print(f"CACHE : MANDATORY Explicit Prompt Cache ACTIVE ({cache_name})")
     print("=" * 70)
 
     start_time = time.time()
@@ -743,7 +776,7 @@ def process_pdf(client, pdf_path, model, output_dir, cache_name):
 
     print(f"Pages in PDF    : {page_count}")
     print(f"Images prepared : {image_count}")
-    print(f"Gemini API call : model={model}, images={image_count}")
+    print(f"Gemini API call : model={model}, images={image_count}, explicit_cache={cache_name or 'implicit-gemini4'}")
 
     response, level = call_model(
         client=client,
@@ -751,6 +784,7 @@ def process_pdf(client, pdf_path, model, output_dir, cache_name):
         prompt=prompt,
         contents=contents,
         cache_name=cache_name,
+        cache_hours=cache_hours,
     )
 
     # The call is billed whether or not the reply parses, so log it first.
@@ -786,6 +820,11 @@ def process_pdf(client, pdf_path, model, output_dir, cache_name):
     print(f"Thinking level  : {level}")
     print(f"Input tokens    : {usage['input_tokens']:,}")
     print(f"Cached tokens   : {usage['cached_tokens']:,}")
+    if cache_name:
+        if usage["cached_tokens"] > 0:
+            print(f"Explicit cache HIT: {usage['cached_tokens']:,} cached token(s) via {cache_name}")
+        else:
+            print(f"WARNING: Explicit cache active ({cache_name}) but API returned 0 cached tokens")
     print(f"Output tokens   : {usage['output_tokens']:,}")
     print(f"Thinking tokens : {usage['thinking_tokens']:,}")
 
@@ -816,8 +855,8 @@ def main(argv=None):
     parser.add_argument(
         "--no-cache",
         action="store_true",
-        default=not CACHE_PROMPT_ENABLED,
-        help="Disable the prompt cache (default follows CACHE_PROMPT in .env)",
+        default=False,
+        help="Disallowed: explicit prompt cache is mandatory for all local and UI runs",
     )
     parser.add_argument("--cache-hours", type=float, default=CACHE_HOURS,
                         help="Cache lifetime. Extended on every run.")
@@ -825,6 +864,10 @@ def main(argv=None):
                         help="Delete the prompt cache after processing")
 
     args = parser.parse_args(argv)
+    if args.no_cache:
+        raise SystemExit(
+            "Error: --no-cache is not allowed because explicit prompt caching is mandatory for all runs."
+        )
 
     api_key = os.getenv("GEMINI_API_KEY", "").strip() or API_KEY
     if not api_key:
@@ -859,23 +902,28 @@ def main(argv=None):
     print(f"\nFound {len(pdfs)} PDF(s)")
     print(f"Model      : {args.model}")
     print(f"Thinking   : {' -> '.join(thinking_chain(args.model))}")
-    print(f"Cache      : {'Disabled' if args.no_cache else 'Enabled'}")
+    env_cache_flag = os.getenv("CACHE_PROMPT", "true").strip().lower()
+    if env_cache_flag in {"0", "false", "no", "off"}:
+        print("Cache      : MANDATORY Explicit Prompt Cache ENABLED (overriding CACHE_PROMPT=false in .env)")
+    else:
+        print("Cache      : MANDATORY Explicit Prompt Cache ENABLED")
 
     cache_name = None
 
-    if not args.no_cache and not args.model.startswith("gemini-4-"):
+    if not args.model.startswith("gemini-4-"):
         cache_name = get_or_create_cache(
             client, args.model, load_prompt(), args.cache_hours
         )
-    elif args.model.startswith("gemini-4-"):
-        print("Cache      : Implicit caching only (Google-managed)")
+        print(f"Cache ID   : {cache_name}")
+    else:
+        print("Cache      : Implicit caching only (Google-managed for gemini-4 model)")
 
     failures = 0
 
     try:
         for pdf in pdfs:
             try:
-                process_pdf(client, pdf, args.model, OUTPUT_DIR, cache_name)
+                process_pdf(client, pdf, args.model, OUTPUT_DIR, cache_name, cache_hours=args.cache_hours)
 
             except Exception as e:
                 failures += 1

@@ -281,11 +281,11 @@ class D2UiTests(unittest.TestCase):
         self.assertEqual(self.win.env_service.load().values["SYSTEM_ID"], "SYS-01")
         self.assertEqual(self.ctl.paths.system_id, "SYS-01")
 
-        with mock.patch.object(self.ctl, "start") as start, mock.patch.object(
+        with mock.patch.object(self.ctl, "start_batch") as start_batch, mock.patch.object(
             QMessageBox, "question", side_effect=AssertionError("Start should not warn that SYSTEM_ID is unset")
         ):
             self.win.dashboard._start()
-        start.assert_called_once_with()
+        start_batch.assert_called_once_with(target_deeds=None)
 
     def test_files_tab_displays_metadata_and_rejects_bad_extension(self):
         wl_card = self.win.files_tab.cards[next(iter(self.win.files_tab.cards))]

@@ -327,7 +327,7 @@ class EnvTab(QWidget):
             return "Portal Credentials"
         if key in {
             "AUTO_SUBMIT", "ALLOW_REVIEW_SUBMIT", "LIST_ORDER", "RETRY_NEEDS_REVIEW",
-            "ONLY_VOLUMES", "DEED_NO", "CONTINUE_AFTER_DEED", "ON_VOLUME_FAILURE",
+            "ONLY_VOLUMES", "ONLY_YEAR", "DEED_NO", "CONTINUE_AFTER_DEED", "ON_VOLUME_FAILURE",
         }:
             return "Automation Behavior"
         if key in {

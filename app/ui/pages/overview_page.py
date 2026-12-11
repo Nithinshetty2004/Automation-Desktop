@@ -4,7 +4,7 @@ import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton,
+    QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QPushButton,
     QScrollArea, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -126,30 +126,54 @@ class OverviewPage(QWidget):
         grid.setHorizontalSpacing(24)
         grid.setVerticalSpacing(8)
         self.fields: dict[str, QLabel] = {}
-        spec = [
+        self.execution_type_combo = QComboBox()
+        self.execution_type_combo.addItem("Batch mode", "batch")
+        self.execution_type_combo.addItem("Synchronized mode", "sync")
+        self.execution_type_combo.setCurrentIndex(0)
+        self.execution_type_combo.setMaximumWidth(220)
+        self.execution_type_combo.setToolTip(
+            "Batch mode runs the 3-stage batch flow (default). Synchronized mode runs the normal sequential flow."
+        )
+
+        # Keep Execution type directly below Execution duration in the left column
+        left_spec = [
             ("status", "Automation status"),
-            ("system", "SYSTEM_ID"),
             ("mode", "Processing mode"),
-            ("selected_deed", "Configured DEED_NO"),
             ("volume", "Current volume"),
-            ("deed", "Current deed"),
             ("since", "Execution duration"),
+            ("execution_type", "Execution type"),
+            ("version", "Installed version"),
+        ]
+        right_spec = [
+            ("system", "SYSTEM_ID"),
+            ("selected_deed", "Configured DEED_NO"),
+            ("deed", "Current deed"),
             ("last", "Last execution activity"),
             ("deeds", "Deed counters"),
             ("volumes", "Volume counters"),
-            ("version", "Installed version"),
         ]
-        # Arrange concisely in 2 columns of (key, value) pairs on desktop widths
-        for idx, (key, title) in enumerate(spec):
-            row = idx // 2
-            col_pair = (idx % 2) * 2
+
+        for row, (key, title) in enumerate(left_spec):
+            k = QLabel(title, objectName="key")
+            grid.addWidget(k, row, 0, Qt.AlignmentFlag.AlignVCenter if key == "execution_type" else Qt.AlignmentFlag.AlignTop)
+            if key == "execution_type":
+                grid.addWidget(self.execution_type_combo, row, 1, Qt.AlignmentFlag.AlignVCenter)
+            else:
+                v = QLabel("-", objectName="value")
+                v.setWordWrap(True)
+                v.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                grid.addWidget(v, row, 1, Qt.AlignmentFlag.AlignTop)
+                self.fields[key] = v
+
+        for row, (key, title) in enumerate(right_spec):
             k = QLabel(title, objectName="key")
             v = QLabel("-", objectName="value")
             v.setWordWrap(True)
             v.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            grid.addWidget(k, row, col_pair, Qt.AlignmentFlag.AlignTop)
-            grid.addWidget(v, row, col_pair + 1, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(k, row, 2, Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(v, row, 3, Qt.AlignmentFlag.AlignTop)
             self.fields[key] = v
+
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(3, 1)
         sc_layout.addLayout(grid)
@@ -270,6 +294,14 @@ class OverviewPage(QWidget):
             QMessageBox.warning(self, APP_NAME, str(exc))
         self.on_change()
 
+    def selected_execution_type(self) -> str:
+        return str(self.execution_type_combo.currentData() or "batch")
+
+    def set_execution_type(self, mode: str) -> None:
+        idx = self.execution_type_combo.findData(mode)
+        if idx >= 0:
+            self.execution_type_combo.setCurrentIndex(idx)
+
     def _start(self):
         if not self.ctl.paths.system_id:
             if not confirm_action(
@@ -278,7 +310,10 @@ class OverviewPage(QWidget):
                 "SYSTEM_ID is not set in .env. Start automation anyway?",
             ):
                 return
-        self._guard(self.ctl.start)
+        if self.selected_execution_type() == "sync":
+            self._guard(self.ctl.start)
+        else:
+            self._guard(lambda: self.ctl.start_batch(target_deeds=None))
 
     def _stop(self):
         snap = self.ctl.snapshot()
@@ -353,7 +388,11 @@ class OverviewPage(QWidget):
         # Update Stat Cards from authoritative counts
         dc = snap.deed_counts or {}
         succ = int(dc.get("submitted", 0) or dc.get("success", 0))
-        fail = int(dc.get("failed", 0)) + int(dc.get("needs_review", 0))
+        fail = (
+            int(dc.get("failed", 0))
+            + int(dc.get("needs_review", 0))
+            + int(dc.get("extraction_failed", 0))
+        )
         pend = int(dc.get("pending", 0))
         proc = int(dc.get("in_progress", 0) or dc.get("processing", 0))
         total = sum(int(v) for v in dc.values())
@@ -376,8 +415,14 @@ class OverviewPage(QWidget):
                 RestartPhase.APPLYING,
             )
         )
+        is_batch = running and getattr(snap, "execution_kind", "sync") == "batch"
+        is_batch_filling = is_batch and ("Filling Forms" in (getattr(snap, "batch_stage", "") or ""))
+        self.execution_type_combo.setEnabled((not running) and (not restart_blocking))
         self.btn_start.setEnabled((not running) and (not restart_blocking))
-        self.btn_stop.setEnabled(running and snap.state != RunState.WAITING_MANUAL)
+        if is_batch:
+            self.btn_stop.setEnabled(is_batch_filling and snap.state != RunState.WAITING_MANUAL)
+        else:
+            self.btn_stop.setEnabled(running and snap.state != RunState.WAITING_MANUAL)
         self.btn_stop.setText("Cancel stop" if snap.stop_requested else "Stop after current deed")
         self.btn_restart.setEnabled(running and (not restart_blocking))
         self.btn_continue.setVisible(snap.state == RunState.WAITING_MANUAL)
