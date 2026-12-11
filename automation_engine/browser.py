@@ -2,7 +2,7 @@ import subprocess
 import time
 from urllib.request import urlopen
 
-from .config import CHROME_PATH, DEBUG_PORT, LOGIN_URL, PROFILE_DIR, TIMEOUT_MS
+from .config import CHROME_PATH, DEBUG_PORT, LOGIN_URL, PROFILE_DIR, TIMEOUT_MS, get_chrome_path
 from .util import log
 
 CDP_HTTP = f"http://127.0.0.1:{DEBUG_PORT}"
@@ -20,10 +20,11 @@ def launch_or_attach(playwright):
     if _cdp_up():
         log(f"Attaching to Chrome already running on port {DEBUG_PORT}")
     else:
+        chrome_path = (CHROME_PATH or "").strip() or get_chrome_path()
         PROFILE_DIR.mkdir(parents=True, exist_ok=True)
         subprocess.Popen(
             [
-                CHROME_PATH,
+                chrome_path,
                 f"--remote-debugging-port={DEBUG_PORT}",
                 f"--user-data-dir={PROFILE_DIR}",
                 "--no-first-run",

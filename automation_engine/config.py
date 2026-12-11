@@ -1,11 +1,11 @@
 import os
 import shutil
-import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
 
 from app.core.paths import home_dir
+from .session import StopRun
 
 _HOME = home_dir()
 load_dotenv(_HOME / ".env")
@@ -17,30 +17,46 @@ CHROME_CANDIDATES = [
 ]
 
 
-def _required(name):
-    value = os.getenv(name)
-    if not value:
-        sys.exit(f"Missing {name} in .env")
-    return value
+def _optional_env(name: str) -> str:
+    return (os.getenv(name) or "").strip()
 
 
-def _find_chrome():
-    configured = os.getenv("CHROME_PATH")
+def _find_chrome() -> str:
+    configured = _optional_env("CHROME_PATH")
     if configured:
         return configured
     for path in CHROME_CANDIDATES:
         if Path(path).exists():
             return path
     found = shutil.which("chrome") or shutil.which("google-chrome")
-    if found:
-        return found
-    sys.exit("Chrome not found. Set CHROME_PATH in .env")
+    return found or ""
+
+
+def get_portal_credentials() -> tuple[str, str]:
+    """Resolve portal credentials at runtime, failing only when an automation run needs them."""
+    load_dotenv(home_dir() / ".env", override=False)
+    username = _optional_env("PORTAL_USERNAME")
+    password = _optional_env("PORTAL_PASSWORD")
+    if not username:
+        raise StopRun("Missing PORTAL_USERNAME in .env")
+    if not password:
+        raise StopRun("Missing PORTAL_PASSWORD in .env")
+    return username, password
+
+
+def get_chrome_path() -> str:
+    """Resolve Chrome executable at launch time instead of failing on module import."""
+    load_dotenv(home_dir() / ".env", override=False)
+    chrome_path = _find_chrome()
+    if not chrome_path:
+        raise StopRun("Chrome not found. Set CHROME_PATH in .env")
+    return chrome_path
 
 
 BASE_URL = os.getenv("PORTAL_URL", "https://enibandhan.bihar.gov.in").rstrip("/")
 LOGIN_URL = f"{BASE_URL}/users/login"
-USERNAME = _required("PORTAL_USERNAME")
-PASSWORD = _required("PORTAL_PASSWORD")
+USERNAME = _optional_env("PORTAL_USERNAME")
+PASSWORD = _optional_env("PORTAL_PASSWORD")
 
 def _resolve_data_dir(env_key: str, default: str) -> Path:
     raw = os.getenv(env_key, "").strip() or default

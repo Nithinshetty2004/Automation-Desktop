@@ -257,6 +257,47 @@ class D4ArchitectureTests(unittest.TestCase):
                 self.assertIn("Error: Reply fields were all empty", str(ctx.exception))
                 self.assertIn("WARNING: rate limited", str(ctx.exception))
 
+    def test_imports_succeed_without_env_and_credentials_checked_at_runtime(self):
+        import subprocess
+        from automation_engine import browser, config, login
+        from automation_engine.session import StopRun
+
+        # Subprocess simulates GitHub Actions checkout with no .env and unset credentials
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_env = dict(os.environ)
+            for key in ("PORTAL_USERNAME", "PORTAL_PASSWORD", "GEMINI_API_KEY", "CHROME_PATH"):
+                clean_env.pop(key, None)
+            clean_env["AUTOMATION_HOME"] = str(Path(tmp) / "empty_data")
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "scripts" / "check_imports.py")],
+                cwd=str(ROOT),
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("Verified 70 module imports cleanly.", proc.stdout)
+
+            # Runtime credential check raises StopRun only when login / run starts
+            with mock.patch.dict(os.environ, {"AUTOMATION_HOME": str(Path(tmp) / "empty_data")}, clear=False), \
+                 mock.patch.object(config, "USERNAME", ""), \
+                 mock.patch.object(config, "PASSWORD", ""), \
+                 mock.patch.object(login, "USERNAME", ""), \
+                 mock.patch.object(login, "PASSWORD", ""):
+                os.environ.pop("PORTAL_USERNAME", None)
+                os.environ.pop("PORTAL_PASSWORD", None)
+                with self.assertRaisesRegex(StopRun, "Missing PORTAL_USERNAME"):
+                    login.login(mock.MagicMock(evaluate=mock.Mock(return_value=None)), force=True)
+
+            # Runtime Chrome check raises StopRun only when launching Chrome without CHROME_PATH
+            with mock.patch.dict(os.environ, {"AUTOMATION_HOME": str(Path(tmp) / "empty_data")}, clear=False), \
+                 mock.patch.object(browser, "CHROME_PATH", ""), \
+                 mock.patch.object(browser, "_cdp_up", return_value=False), \
+                 mock.patch.object(config, "_find_chrome", return_value=""):
+                with self.assertRaisesRegex(StopRun, "Chrome not found"):
+                    browser.launch_or_attach(mock.MagicMock())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

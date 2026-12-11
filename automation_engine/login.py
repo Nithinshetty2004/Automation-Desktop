@@ -13,6 +13,7 @@ from .config import (
     LOGIN_WAIT_SECONDS,
     PASSWORD,
     USERNAME,
+    get_portal_credentials,
 )
 from .util import log
 
@@ -317,9 +318,18 @@ def _refresh_captcha(page):
     log("CAPTCHA refreshed successfully.")
 
 
+def _credentials() -> tuple[str, str]:
+    user = (USERNAME or "").strip()
+    pwd = (PASSWORD or "").strip()
+    if user and pwd:
+        return user, pwd
+    return get_portal_credentials()
+
+
 def _fill_credentials(page):
-    page.locator("#user_name").fill(USERNAME)
-    page.locator("#password").fill(PASSWORD)
+    username, password = _credentials()
+    page.locator("#user_name").fill(username)
+    page.locator("#password").fill(password)
 
     # Trigger blur if the portal validates on focus change.
     page.locator("#password").press("Tab")
@@ -367,6 +377,7 @@ def login(page, force=False):
         log("Already logged in. Skipping login.")
         return True
 
+    _credentials()
     CAPTCHA_DIR.mkdir(parents=True, exist_ok=True)
 
     for attempt in range(1, LOGIN_ATTEMPTS + 1):
