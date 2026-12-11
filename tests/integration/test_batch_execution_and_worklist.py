@@ -767,8 +767,8 @@ class BatchPipelineAndUiTests(unittest.TestCase):
              mock.patch.object(batch_runner, "submit_deed", return_value=None), \
              mock.patch.object(batch_runner, "_ensure_search_index_after_fill", return_value=None):
             res = batch_runner.run_batch(target_deeds=1)
-        # Stage 1 checks 1990 (miss) -> 1985 (hit); Stage 3B opens 1985 to fill
-        self.assertEqual(attempted_years, ["1990", "1985", "1985"])
+        # Stage 1 checks 1990 (miss) -> 1985 (hit); Stage 3B stays on open 1985 without reopening
+        self.assertEqual(attempted_years, ["1990", "1985"])
         self.assertEqual(res["filled"], 1)
         self.assertTrue((out_dir / "deed_101_1985_vol5").is_dir())
 

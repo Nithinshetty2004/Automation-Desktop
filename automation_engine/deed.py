@@ -253,6 +253,32 @@ def _parse_list(resp):
     return ListResult(True, deeds)
 
 
+def _wait_visible_fast(page, locator, timeout_ms: int) -> None:
+    """Wait for `locator` in 0.5s slices, raising SessionLost immediately on portal logout."""
+    if session_lost(page):
+        raise SessionLost()
+    deadline = time.monotonic() + max(0.5, timeout_ms / 1000.0)
+    while True:
+        if session_lost(page):
+            raise SessionLost()
+        try:
+            if locator.is_visible():
+                return
+        except Exception:
+            pass
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            raise PWTimeout(f"Timed out after {timeout_ms}ms waiting for element")
+        try:
+            locator.wait_for(state="visible", timeout=min(500, remaining_ms))
+            return
+        except PWTimeout:
+            if session_lost(page):
+                raise SessionLost() from None
+            if time.monotonic() >= deadline:
+                raise
+
+
 def reload_list(page, status, attempts=2):
     """Force-load the Pending ('P') or In-Progress ('I') list and report what the portal returned.
 
@@ -265,16 +291,19 @@ def reload_list(page, status, attempts=2):
 
     for attempt in range(1, attempts + 1):
         try:
-            select.wait_for(state="visible", timeout=PROCESS_TIMEOUT_MS)
+            _wait_visible_fast(page, select, PROCESS_TIMEOUT_MS)
             try:
-                page.wait_for_load_state("networkidle", timeout=5_000)  # let the page finish its own startup
+                page.wait_for_load_state("networkidle", timeout=2_500)
             except PWTimeout:
-                pass
+                if session_lost(page):
+                    raise SessionLost() from None
             if select.input_value() == status:
                 # onchange only fires on a change, so move away first
                 try:
                     _change_status(page, OTHER_STATUS[status])
                 except PWTimeout:
+                    if session_lost(page):
+                        raise SessionLost() from None
                     log(f"{STATUS_NAME[status]} list: the switch to {STATUS_NAME[OTHER_STATUS[status]]} gave no response")
             resp = _change_status(page, status)
             break
@@ -290,6 +319,8 @@ def reload_list(page, status, attempts=2):
     if resp is None:
         log(f"{STATUS_NAME[status]} list FAILED: {reason}")
         return ListResult(False, reason=reason)
+    if getattr(resp, "status", 200) == 401:
+        raise SessionLost()
 
     result = _parse_list(resp)
     if result.ok:
@@ -305,7 +336,7 @@ def process_volume(page, row):
     started = time.time()
     row.get_by_text("Process", exact=True).first.click()
     try:
-        page.locator("#deed_status").wait_for(state="visible", timeout=PROCESS_TIMEOUT_MS)
+        _wait_visible_fast(page, page.locator("#deed_status"), PROCESS_TIMEOUT_MS)
     except PWTimeout:
         if session_lost(page):
             raise SessionLost() from None
@@ -373,36 +404,71 @@ def _meta_matches_signature(meta: dict, sig: str) -> bool:
     return False
 
 
+_DEED_FOLDER_RE = re.compile(r"^deed_(.+)_(\d+)_vol([^/\\]+)$")
+
+
 def find_existing_deed(out_dir: Path, sig: str, deed_no: str) -> tuple[Path, Path] | None:
     """Return (folder, pdf_path) when a valid PDF for `(sig, deed_no)` already exists locally."""
     out_dir = Path(out_dir)
     if not out_dir.is_dir():
         return None
+    sig_parts = sig.split("|") if sig else []
+    sig_year = sig_parts[1].strip() if len(sig_parts) >= 2 else ""
+    sig_vol = sig_parts[2].strip() if len(sig_parts) >= 3 else ""
+
     for folder in sorted(out_dir.glob("deed_*")):
         if not folder.is_dir():
             continue
         meta_path = folder / "meta.json"
-        if not meta_path.is_file():
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            if not _same_deed_no(meta.get("doct_no"), deed_no):
+                continue
+            if not _meta_matches_signature(meta, sig):
+                continue
+            pdf_path = _folder_pdf_path(folder, meta)
+            if pdf_path is not None:
+                return folder, pdf_path
             continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+
+        m = _DEED_FOLDER_RE.match(folder.name)
+        if not m:
             continue
-        if not isinstance(meta, dict):
+        f_deed, f_year, f_vol = m.group(1), m.group(2), m.group(3)
+        if not _same_deed_no(f_deed, deed_no):
             continue
-        if not _same_deed_no(meta.get("doct_no"), deed_no):
+        if sig and (f_year != sig_year or f_vol != sig_vol):
             continue
-        if not _meta_matches_signature(meta, sig):
-            continue
-        pdf_path = _folder_pdf_path(folder, meta)
-        if pdf_path is not None:
-            return folder, pdf_path
+        expected = folder / f"{f_vol}_{f_deed}_{f_year}.pdf"
+        if _is_valid_pdf(expected):
+            return folder, expected
     return None
 
 
-def _sync_reused_meta(folder: Path, row_cells, status: str) -> None:
-    meta_path = Path(folder) / "meta.json"
+def _sync_reused_meta(folder: Path, row_cells, status: str, deed_no: str = "", pdf_path: Path | None = None) -> None:
+    folder = Path(folder)
+    meta_path = folder / "meta.json"
     if not meta_path.is_file():
+        m = _DEED_FOLDER_RE.match(folder.name)
+        if m:
+            f_deed, f_year, f_vol = m.group(1), m.group(2), m.group(3)
+            meta = {
+                "volume_id": f_vol,
+                "doct_no": str(deed_no or f_deed),
+                "presentation_year": f_year,
+                "list_row": list(row_cells) if row_cells else [],
+                "list_status": status,
+                "pdf_saved": True,
+            }
+            try:
+                meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
         return
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -463,16 +529,21 @@ def download_next(page, row_cells, state, sig, status, target_deed=None):
     """Load the list for `status`, pick the lowest deed not tried yet (or `target_deed`) and save its PDF.
 
     Already-downloaded local PDFs are reused without re-downloading from the portal.
-    Deeds previously marked as `extraction_failed` are deferred after normal deeds.
+    When `state.prefer_existing_pdfs` is True (Batch Stage 1), any unsubmitted deed whose PDF
+    already exists locally is selected first before downloading new deeds from the portal.
+    Otherwise (Normal Worklist), deeds marked `extraction_failed` run last.
 
     Outcome kinds: deed, empty, all_tried, failed.
     """
+    if session_lost(page):
+        raise SessionLost()
     result = reload_list(page, status)
     if not result.ok:
         return Outcome("failed", reason=result.reason)
     if result.empty:
         return Outcome("empty")
 
+    prefer_local = bool(getattr(state, "prefer_existing_pdfs", False))
     if target_deed is not None:
         want = str(target_deed).strip()
         deed_label = next(
@@ -492,14 +563,24 @@ def download_next(page, row_cells, state, sig, status, target_deed=None):
         if not untried:
             log(f"Every {STATUS_NAME[status]} deed in this volume was already tried")
             return Outcome("all_tried", labels=result.deeds, reason="deeds remain but were already tried")
-        normal = [d for d in untried if not _is_extraction_failed_state(state, sig, d)]
-        deferred = [d for d in untried if _is_extraction_failed_state(state, sig, d)]
-        if not normal and deferred:
-            log(
-                f"{STATUS_NAME[status]} list: only extraction_failed deed(s) remain ({deferred}); "
-                "processing them at last"
-            )
-        deed_label = (normal + deferred)[0]
+        if prefer_local:
+            local_deeds = [d for d in untried if find_existing_deed(OUT_DIR, sig, d) is not None]
+            remote_deeds = [d for d in untried if d not in local_deeds]
+            if local_deeds:
+                log(
+                    f"{STATUS_NAME[status]} list: prioritizing {len(local_deeds)} previously downloaded, "
+                    "unsubmitted local PDF deed(s) before downloading new deeds"
+                )
+            deed_label = (local_deeds + remote_deeds)[0]
+        else:
+            normal = [d for d in untried if not _is_extraction_failed_state(state, sig, d)]
+            deferred = [d for d in untried if _is_extraction_failed_state(state, sig, d)]
+            if not normal and deferred:
+                log(
+                    f"{STATUS_NAME[status]} list: only extraction_failed deed(s) remain ({deferred}); "
+                    "processing them at last"
+                )
+            deed_label = (normal + deferred)[0]
 
     log(f"Next deed: {deed_label} ({STATUS_NAME[status]})")
     state.mark(sig, deed_label, "in_progress")
@@ -507,7 +588,7 @@ def download_next(page, row_cells, state, sig, status, target_deed=None):
     existing = find_existing_deed(OUT_DIR, sig, deed_label)
     if existing is not None:
         existing_folder, existing_pdf = existing
-        _sync_reused_meta(existing_folder, row_cells, status)
+        _sync_reused_meta(existing_folder, row_cells, status, deed_no=deed_label, pdf_path=existing_pdf)
         log(f"Deed {deed_label}: PDF already present locally ({existing_pdf}); skipping PDF download")
         return Outcome("deed", deed=deed_label, folder=existing_folder, reused_pdf=True)
 
@@ -529,6 +610,8 @@ def download_next(page, row_cells, state, sig, status, target_deed=None):
         state.mark(sig, deed_label, "download_failed", repr(exc)[:300])
         return Outcome("failed", deed=deed_label, reason=repr(exc)[:300])
     except Exception as exc:
+        if session_lost(page):
+            raise SessionLost() from None
         log(f"Download failed for deed {deed_label}: {exc!r}")
         state.mark(sig, deed_label, "download_failed", repr(exc)[:300])
         return Outcome("failed", deed=deed_label, reason=repr(exc)[:300])

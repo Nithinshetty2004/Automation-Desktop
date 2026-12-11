@@ -36,8 +36,11 @@ _dd = None
 def _get_ocr():
     global _dd
     if _dd is None:
+        log("OCR: loading model (one-time)")
         import ddddocr
         _dd = ddddocr.DdddOcr(show_ad=False)
+    else:
+        log("OCR: reusing cached model")
     return _dd
 
 
@@ -141,7 +144,6 @@ def _prep(c, h=96):
 
 def solve_captcha(image_path):
     try:
-        log("OCR: loading model")
         dd = _get_ocr()
         log("OCR: model ready, segmenting")
         crops = _segment(image_path)
@@ -170,34 +172,74 @@ def _token(page):
 
 
 def _wait_for_login(page):
-    """
-    Wait for login success.
+    """Race between dashboard/login-success indicators and invalid-CAPTCHA failure indicators."""
+    deadline = time.monotonic() + LOGIN_WAIT_SECONDS
+    alerts: list[str] = []
+    auth_rejected = [False]
 
-    Returns:
-        True  - login successful
-        False - login page returned to blank state
-    """
-    deadline = time.time() + LOGIN_WAIT_SECONDS
+    def _observe_dialog(dialog):
+        alerts.append(str(getattr(dialog, "message", "") or ""))
 
-    while time.time() < deadline:
-        if _token(page):
-            return True
-
+    def _observe_response(resp):
         try:
-            current_url = page.url.lower()
-
-            if "users/login" not in current_url:
-                return True
-
-            username_value = page.locator("#user_name").input_value()
-
-            if not username_value.strip():
-                return False
-
+            url = str(getattr(resp, "url", "") or "").lower()
+            if "/login" in url or "/signin" in url or "/authenticate" in url:
+                if getattr(resp, "status", 200) >= 400:
+                    auth_rejected[0] = True
+                    return
+                try:
+                    body = resp.json()
+                    if isinstance(body, dict) and body.get("status") is False:
+                        auth_rejected[0] = True
+                except Exception:
+                    pass
         except Exception:
             pass
 
-        page.wait_for_timeout(500)
+    has_listeners = hasattr(page, "on") and hasattr(page, "remove_listener")
+    if has_listeners:
+        try:
+            page.on("dialog", _observe_dialog)
+            page.on("response", _observe_response)
+        except Exception:
+            has_listeners = False
+
+    try:
+        while time.monotonic() < deadline:
+            if _token(page):
+                return True
+
+            try:
+                current_url = str(getattr(page, "url", "") or "").lower()
+                if "users/login" not in current_url and current_url not in ("", "about:blank"):
+                    return True
+
+                try:
+                    if page.get_by_text("Digitization of Registered Records", exact=True).first.is_visible():
+                        return True
+                except Exception:
+                    pass
+
+                if auth_rejected[0] or any(
+                    re.search(r"invalid|incorrect|wrong|captcha|expired|failed", msg, re.I)
+                    for msg in alerts
+                ):
+                    return False
+
+                username_value = page.locator("#user_name").input_value()
+                if not username_value.strip():
+                    return False
+            except Exception:
+                pass
+
+            page.wait_for_timeout(200)
+    finally:
+        if has_listeners:
+            for ev, fn in (("dialog", _observe_dialog), ("response", _observe_response)):
+                try:
+                    page.remove_listener(ev, fn)
+                except Exception:
+                    pass
 
     return bool(_token(page))
 
@@ -270,7 +312,7 @@ def _refresh_captcha(page):
         timeout=10000,
     )
 
-    page.wait_for_timeout(500)
+    page.wait_for_timeout(150)
 
     log("CAPTCHA refreshed successfully.")
 
@@ -282,7 +324,7 @@ def _fill_credentials(page):
     # Trigger blur if the portal validates on focus change.
     page.locator("#password").press("Tab")
 
-    page.wait_for_timeout(1000)
+    page.wait_for_timeout(150)
 
 def _valid_guess(guess):
     return len(guess) == 5 and "?" not in guess
@@ -333,12 +375,22 @@ def login(page, force=False):
         try:
             log(f"Login attempt {attempt}/{LOGIN_ATTEMPTS}")
 
-            # Open login page only for the first attempt.
+            # Open login page only when not already sitting on users/login with #user_name visible.
             if attempt == 1:
-                page.goto(
-                    LOGIN_URL,
-                    wait_until="domcontentloaded",
-                )
+                already_on_login = False
+                try:
+                    already_on_login = (
+                        "users/login" in str(getattr(page, "url", "") or "").lower()
+                        and page.locator("#user_name").is_visible()
+                    )
+                except Exception:
+                    already_on_login = False
+
+                if not already_on_login:
+                    page.goto(
+                        LOGIN_URL,
+                        wait_until="domcontentloaded",
+                    )
 
                 # Clear existing session token.
                 page.evaluate(

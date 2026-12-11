@@ -7,7 +7,11 @@ from playwright.sync_api import TimeoutError as PWTimeout
 
 from .forms import (
     Activity,
+    _nonempty_str,
+    _suggestions_ready,
+    _wait_short_condition,
     choose_option,
+    click_and_confirm_write,
     click_save,
     fill_date,
     fill_field,
@@ -85,7 +89,6 @@ def _delete_all_rows(page, tab_id, pane_id, rows_sel, trash_sel, what):
             )
         except PWTimeout:
             raise RuntimeError(f"{what}: row count did not drop below {before} after clicking delete")
-        page.wait_for_timeout(500)
     left = _row_count(page, rows_sel)
     if left:
         raise RuntimeError(f"{what}: {left} row(s) still present after deleting")
@@ -109,12 +112,7 @@ def _selected_text(page, selector):
 
 def _select_instrument(page):
     choose_option(page, "#instrumentType", INSTRUMENT_TYPE, "Instrument Type", strict=True)
-    try:
-        page.wait_for_load_state("networkidle", timeout=5_000)
-    except PWTimeout:
-        pass
     page.wait_for_function("document.getElementById('instrumentSubType').options.length > 1", timeout=10_000)
-    page.wait_for_timeout(500)
     choose_option(page, "#instrumentSubType", INSTRUMENT_SUB_TYPE, "Instrument Sub-Type", strict=True)
     for selector, expected in (("#instrumentType", INSTRUMENT_TYPE), ("#instrumentSubType", INSTRUMENT_SUB_TYPE)):
         actual = _selected_text(page, selector)
@@ -125,17 +123,21 @@ def _select_instrument(page):
 def _fill_index(page, act, values, on_pages_conflict=None):
     log("Filling Index tab...")
     open_tab(page, "nav-home-tab", "nav-home")
+    if hasattr(page, "locator"):
+        page.locator("#presentation_date").wait_for(state="visible", timeout=10_000)
     fill_date(page, "#presentation_date", "#date_suggestions", values["presentation_date"], "Presentation Date")
     fill_date(page, "#registration_date", "#registration_suggestions", values["registration_date"], "Registration Date")
     _select_instrument(page)
     for retry in range(MAX_PAGE_RETRIES + 1):
         if retry:
             open_tab(page, "nav-home-tab", "nav-home")
+            if hasattr(page, "locator"):
+                page.locator("#start_page").wait_for(state="visible", timeout=10_000)
         fill_field(page, "#start_page", values["page_from"], "Page No. From")
         fill_field(page, "#end_page", values["page_to"], "Page No. To")
         act.check("Index fields")
         try:
-            click_save(page, act, "Index Save")
+            click_save(page, act, "Index Save", url_part="meta-data/v1/request/save")
             return
         except RuntimeError as exc:
             if "already been assigned" not in str(exc).lower() or on_pages_conflict is None:
@@ -165,8 +167,13 @@ def _fill_party(page, act, values):
         fill_field(page, "#party_name", party["name"], "Party Name")
         fill_field(page, "#party_relation_name", party["relation_name"], "Relation Name")
         act.check(f"Party {number} fields")
-        page.locator("#createbtn").click()
-        act.wait_for_event(timeout_ms=5000)
+        click_and_confirm_write(
+            page,
+            act,
+            lambda: page.locator("#createbtn").click(),
+            f"Add Party {number}",
+            timeout_ms=10_000,
+        )
         act.check(f"Add Party {number}")
         wait_row(page, PARTY_ROWS, [party["name"]])
         count = _row_count(page, PARTY_ROWS)
@@ -189,7 +196,7 @@ def _village_name_sim(option_text, village):
     )
 
 
-def _try_village(page, thana_no, villages, what="Property Village/Thana"):
+def _try_village(page, thana_no, villages, what="Property Village/Thana", listv2_already_fetched=False):
     """Type the Thana No in Village/Thana and click a matching option. Returns the chosen text or None."""
     inp = page.locator("#prop_village")
     items = page.locator("#prop_village_suggestions li")
@@ -204,18 +211,39 @@ def _try_village(page, thana_no, villages, what="Property Village/Thana"):
     attempts.append(("", "fallback"))
     attempts = list(dict.fromkeys(attempts))
 
-    for text, search_mode in attempts:
+    for attempt_idx, (text, search_mode) in enumerate(attempts):
         inp.scroll_into_view_if_needed()
         inp.click()
         inp.fill("")
         if text:
-            inp.press_sequentially(text, delay=40)
-            inp.dispatch_event("input")
-            inp.dispatch_event("keyup")
+            def _trigger_village_search(_t=text):
+                inp.press_sequentially(_t, delay=30)
+                inp.dispatch_event("input")
+                inp.dispatch_event("keyup")
+
+            if hasattr(page, "expect_response") and (not listv2_already_fetched or attempt_idx > 0):
+                try:
+                    with page.expect_response(
+                        lambda r: (
+                            getattr(getattr(r, "request", None), "method", "") == "POST"
+                            and "user/v2/village/listv2" in str(getattr(r, "url", "") or "")
+                        ),
+                        timeout=4_000,
+                    ) as resp_info:
+                        _trigger_village_search()
+                    resp = resp_info.value
+                    status = getattr(resp, "status", 200)
+                    if isinstance(status, int) and status >= 400:
+                        raise RuntimeError(f"{what}: village/listv2 returned HTTP {status}")
+                    log(f"{what}: village/listv2 -> HTTP {status if isinstance(status, int) else 200}")
+                except PWTimeout:
+                    pass
+            else:
+                _trigger_village_search()
         else:
             inp.press("ArrowDown")
-        page.wait_for_timeout(800)
-        if items.count() == 0:
+        _wait_short_condition(page, lambda: _suggestions_ready(items), timeout_ms=700, step_ms=40)
+        if not _suggestions_ready(items):
             log(f"{what}: no options after searching {text!r}")
             continue
         page.locator("#prop_village_suggestions").evaluate("e => e.style.display = 'block'")
@@ -247,16 +275,20 @@ def _try_village(page, thana_no, villages, what="Property Village/Thana"):
                 log(f"{what}: options did not match Thana No {thana_no} or village name; trying fallback")
                 continue
         items.nth(idx).click(force=True)
-        page.wait_for_timeout(300)
-        log(f"{what}: selected {texts[idx]!r} (field shows {inp.input_value()!r})")
+        _wait_short_condition(page, lambda: bool(_nonempty_str(inp.input_value())), timeout_ms=400, step_ms=35)
+        shown = _nonempty_str(inp.input_value())
+        if not shown:
+            raise RuntimeError(f"{what}: field shows empty after selecting {texts[idx]!r}")
+        log(f"{what}: selected {texts[idx]!r} (field shows {shown!r})")
         return texts[idx]
     return None
 
 
-def _pick_circle_and_village(page, prop):
+def _pick_circle_and_village(page, prop, act=None):
     """Try each candidate circle until one gives a village. Raises if none does."""
     for number, cand in enumerate(prop["candidates"], 1):
         log(f"Property: trying circle {number}/{len(prop['candidates'])}: {cand['circle']!r} for Thana No {prop['thana_no']}")
+        writes_before = len(act.writes) if act is not None else 0
         pick_village_progressive_backspace(
             page,
             value=clean_name(cand["circle"]),
@@ -266,13 +298,25 @@ def _pick_circle_and_village(page, prop):
             what="Property Circle",
             require_id=False,
         )
-        log(f"Property Circle: field shows {page.locator('#prop_circle').input_value()!r}")
-        page.wait_for_timeout(1000)
+        circle_shown = page.locator("#prop_circle").input_value()
+        circle_id = (
+            page.locator("#prop_circle_id").evaluate("e => e.value")
+            if page.locator("#prop_circle_id").count()
+            else ""
+        )
+        log(f"Property Circle verified: text={circle_shown!r}, hidden_id={circle_id!r}")
+        listv2_seen = False
+        if act is not None:
+            for _m, url, status in act.writes[writes_before:]:
+                if "user/v2/village/listv2" in str(url):
+                    if isinstance(status, int) and status >= 400:
+                        raise RuntimeError(f"Property Circle: village/listv2 failed with HTTP {status}")
+                    listv2_seen = True
         villages = list(dict.fromkeys([
             *cand["villages"],
             *(prop.get("search_names") or []),
         ]))
-        if _try_village(page, prop["thana_no"], [v for v in villages if v]):
+        if _try_village(page, prop["thana_no"], [v for v in villages if v], listv2_already_fetched=listv2_seen):
             return
         log(f"Property: no village for Thana No {prop['thana_no']} under circle {cand['circle']!r}")
     raise RuntimeError(
@@ -333,23 +377,21 @@ def _fill_multi_number_field(page, selector, value, what):
 
     for variant in dict.fromkeys(variants):
         loc.fill(variant)
-        page.wait_for_timeout(200)
         got = loc.input_value()
         if got:
             loc.press("Tab")
-            page.wait_for_timeout(200)
+            page.wait_for_timeout(40)
             got = loc.input_value()
             if got and got.replace(" ", "") == compact:
                 log(f"{what}: {got}")
                 return got
 
         loc.fill("")
-        loc.press_sequentially(variant, delay=30)
-        page.wait_for_timeout(200)
+        loc.press_sequentially(variant, delay=25)
         got = loc.input_value()
         if got:
             loc.press("Tab")
-            page.wait_for_timeout(200)
+            page.wait_for_timeout(40)
             got = loc.input_value()
             if got and got.replace(" ", "") == compact:
                 log(f"{what}: {got}")
@@ -390,17 +432,21 @@ def _fill_property(page, act, values):
         khata_no = prop["khata_no"]
         khasra_no = prop["khasra_no"]
         fill_property_input(page, "#prop_district", "#prop_district_suggestions", "#prop_district_id", district, "Property District")
-        page.wait_for_timeout(500)
+        page.locator("#prop_sro").wait_for(state="visible", timeout=5_000)
         fill_property_input(page, "#prop_sro", "#prop_sro_suggestions", "#prop_sro_id", sro, "Property Registration Office")
-        page.wait_for_timeout(500)
-        _pick_circle_and_village(page, prop)
-        page.wait_for_timeout(400)
+        page.locator("#prop_circle").wait_for(state="visible", timeout=5_000)
+        _pick_circle_and_village(page, prop, act=act)
         khata_entered = _fill_khata_field(page, khata_no)
         khasra_entered = _fill_khasra_field(page, khasra_no)
         act.check(f"Property {row_number} fields")
 
-        page.locator("#createpropbtn").click()
-        act.wait_for_event(timeout_ms=5000)
+        click_and_confirm_write(
+            page,
+            act,
+            lambda: page.locator("#createpropbtn").click(),
+            f"Add Property {row_number}",
+            timeout_ms=10_000,
+        )
         act.check(f"Add Property {row_number}")
         wait_row(page, PROPERTY_ROWS, [khata_entered, khasra_entered])
         count = _row_count(page, PROPERTY_ROWS)
@@ -440,38 +486,65 @@ def fill_all(page, values, clear_existing=False, on_pages_conflict=None):
 
 
 def submit_deed(page):
-    """Click Submit, require a successful write plus a 'created successfully' alert,
+    """Click Submit, require POST .../meta-data/v1/request/create 200 OK plus a 'created successfully' alert,
     then require the portal to return to Search Index. Never retry a SubmitUnconfirmed blindly."""
     button = page.locator("#addVolumeBtn")
     button.wait_for(state="visible")
     act = Activity(page)
     act.start()
     try:
-        button.click()
-        if not act.wait_for_event(timeout_ms=20_000):
-            raise SubmitUnconfirmed("Submit was clicked but no server request or alert followed")
+        if hasattr(page, "expect_response"):
+            def _create_matcher(r):
+                req = getattr(r, "request", None)
+                method = getattr(req, "method", "")
+                url = str(getattr(r, "url", "") or "")
+                return method in ("POST", "PUT") and "meta-data/v1/request/create" in url
+
+            try:
+                with page.expect_response(_create_matcher, timeout=20_000) as resp_info:
+                    button.click()
+                resp = resp_info.value
+                status = getattr(resp, "status", None)
+                if isinstance(status, int) and status >= 400:
+                    _wait_short_condition(
+                        page,
+                        lambda: any(Forms.BAD_ALERT.search(m) for m in act.dialogs),
+                        timeout_ms=800,
+                        step_ms=40,
+                    )
+            except PWTimeout:
+                pass
+        else:
+            button.click()
+            if not act.wait_for_event(timeout_ms=20_000):
+                raise SubmitUnconfirmed("Submit was clicked but no server request or alert followed")
 
         waited = 0
-        while waited < 30_000:
+        while waited < 15_000:
             created = any(CREATED_ALERT.search(m) for m in act.dialogs)
-            wrote = any(m in ("POST", "PUT") and s < 400 for m, _, s in act.writes)
-            if created and wrote:
+            wrote = any(m in ("POST", "PUT") and isinstance(s, int) and s < 400 for m, _, s in act.writes)
+            errors = [w for w in act.writes if isinstance(w[2], int) and w[2] >= 400]
+            bad = [
+                m for m in act.dialogs
+                if Forms.BAD_ALERT.search(m) and not CONFIRM_ALERT.search(m) and not CREATED_ALERT.search(m)
+            ]
+            if (created and wrote) or errors or bad:
                 break
-            page.wait_for_timeout(250)
-            waited += 250
+            page.wait_for_timeout(50)
+            waited += 50
 
         for method, url, status in act.writes:
             log(f"Submit: {method} {url} -> {status}")
         for msg in act.dialogs:
             log(f"Submit: portal alert: {msg}")
 
-        errors = [w for w in act.writes if w[2] >= 400]
+        errors = [w for w in act.writes if isinstance(w[2], int) and w[2] >= 400]
         bad = [
             m for m in act.dialogs
             if Forms.BAD_ALERT.search(m) and not CONFIRM_ALERT.search(m) and not CREATED_ALERT.search(m)
         ]
         created = any(CREATED_ALERT.search(m) for m in act.dialogs)
-        wrote = any(m in ("POST", "PUT") and s < 400 for m, _, s in act.writes)
+        wrote = any(m in ("POST", "PUT") and isinstance(s, int) and s < 400 for m, _, s in act.writes)
         if errors or bad:
             raise SubmitUnconfirmed(f"Submit failed. Server errors: {errors}. Alerts: {bad}")
         if not (created and wrote):

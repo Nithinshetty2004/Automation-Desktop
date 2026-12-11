@@ -80,12 +80,14 @@ class _BatchDownloadTracker:
     """Tracks Batch-downloaded and already-processed deeds so completed deeds never repeat across runs."""
 
     _PROCESSED_STATUSES = {"submitted", "done", "completed", "saved", "filled_manual", "needs_review"}
+    prefer_existing_pdfs = True
 
     def __init__(self, state: State, processed_path: Path | None = None):
         self.state = state
         self.processed_path = Path(processed_path) if processed_path else (home_dir() / "returned_data" / "batch_done.json")
         self.attempted: set[str] = set()
         self.downloaded: set[str] = set()
+        self.in_flight: str | None = None
         self.processed: set[str] = self._load_processed()
 
     def _load_processed(self) -> set[str]:
@@ -110,19 +112,30 @@ class _BatchDownloadTracker:
         key = self._key(sig, deed)
         if key in self.attempted or key in self.downloaded or key in self.processed:
             return True
-        if self.state.tried(sig, deed):
-            return True
         entry = self.state.data.get("deeds", {}).get(key)
         return bool(isinstance(entry, dict) and entry.get("status") in self._PROCESSED_STATUSES)
 
     def mark(self, sig: str, deed: str, status: str, detail: str | None = None, *args, **kwargs):
         key = self._key(sig, deed)
         self.attempted.add(key)
+        if status == "in_progress":
+            self.in_flight = key
+        elif self.in_flight == key:
+            self.in_flight = None
         if status == "download_failed":
             self.state.mark(sig, deed, status, detail)
 
     def finish(self, sig: str, deed: str):
-        self.downloaded.add(self._key(sig, deed))
+        key = self._key(sig, deed)
+        if self.in_flight == key:
+            self.in_flight = None
+        self.downloaded.add(key)
+
+    def release_in_flight(self) -> None:
+        """Undo attempted marker for an interrupted in-progress deed so resume retries it cleanly."""
+        if self.in_flight:
+            self.attempted.discard(self.in_flight)
+            self.in_flight = None
 
     def record_processed(self, sig: str, deed: str) -> None:
         key = self._key(sig, deed)
@@ -162,19 +175,100 @@ def _find_pdf_in_folder(folder: Path) -> Path | None:
     return pdfs[0] if pdfs else None
 
 
+def _is_search_index_ready(page) -> bool:
+    try:
+        return (
+            page.locator("#deed_status").is_visible() is True
+            and page.locator("#deed_no").is_visible() is True
+            and page.locator("#addVolumeBtn").is_visible() is not True
+        )
+    except Exception:
+        return False
+
+
+def _wait_for_search_index_controls(page, timeout_ms: int = 3_000) -> bool:
+    deadline = time.monotonic() + max(0.2, timeout_ms / 1000.0)
+    while True:
+        if session_lost(page):
+            raise SessionLost()
+        if _is_search_index_ready(page):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            page.wait_for_timeout(150)
+        except Exception:
+            return _is_search_index_ready(page)
+
+
+def _find_portal_back_button(page):
+    for selector, kwargs in (
+        ("#backbtn:visible", {}),
+        ("button:visible", {"has_text": re.compile(r"back", re.I)}),
+    ):
+        try:
+            loc = page.locator(selector, **kwargs)
+            cnt = loc.count()
+            if isinstance(cnt, int) and cnt > 0:
+                return loc.first
+        except Exception:
+            pass
+    return None
+
+
 def _go_back_to_search_index(page, record: dict, cells=None, search_index_timeout_ms: int = 25_000):
-    """Return to Search Index using Chrome's native Back (`page.go_back`), falling back to reopening volume."""
+    """Reach Search Index using the 4-step fallback chain:
+    1. Already on Search Index -> return immediately.
+    2. Chrome native Back (page.go_back) -> wait briefly (<=3s).
+    3. Portal in-page Back button -> wait briefly (<=3s).
+    4. Last resort -> reopen exact active volume from Metadata Creation list.
+    """
+    if session_lost(page):
+        raise SessionLost()
+
+    # Step 1: already on Search Index
+    if _is_search_index_ready(page):
+        return cells
+
+    step_wait_ms = max(500, min(3_000, int(search_index_timeout_ms)))
+
+    # Step 2: Chrome native Back
     try:
         log("Returning to Search Index via Chrome native Back (page.go_back)")
         page.go_back(wait_until="domcontentloaded")
-        page.locator("#deed_status").wait_for(state="visible", timeout=search_index_timeout_ms)
-        page.locator("#deed_no").wait_for(state="visible", timeout=search_index_timeout_ms)
-        page.locator("#addVolumeBtn").wait_for(state="hidden", timeout=10_000)
-        return cells
+        if _wait_for_search_index_controls(page, timeout_ms=step_wait_ms):
+            return cells
+    except SessionLost:
+        raise
     except Exception as exc:
-        log(f"Native Back did not land on Search Index ({exc!r}); falling back to reopening volume")
-        return_to_list(page)
-        return dl_open_volume(page, record)
+        if session_lost(page):
+            raise SessionLost() from None
+        log(f"Native Back did not land on Search Index ({exc!r})")
+
+    if session_lost(page):
+        raise SessionLost()
+
+    # Step 3: Portal in-page Back button
+    back_btn = _find_portal_back_button(page)
+    if back_btn is not None:
+        try:
+            log("Native Back did not reveal Search Index; trying portal Back button")
+            back_btn.click()
+            if _wait_for_search_index_controls(page, timeout_ms=step_wait_ms):
+                return cells
+        except SessionLost:
+            raise
+        except Exception as exc:
+            if session_lost(page):
+                raise SessionLost() from None
+            log(f"Portal Back button failed ({exc!r})")
+
+    # Step 4: Last resort only -> reopen active volume from list
+    if session_lost(page):
+        raise SessionLost()
+    log("Search Index not reached via native Back or portal Back; reopening active volume from list")
+    return_to_list(page)
+    return dl_open_volume(page, record)
 
 
 def _is_not_found_error(exc: Exception) -> bool:
@@ -189,9 +283,14 @@ def _stage1_download_volume(
     list_order: tuple[str, ...],
     target_deeds: int,
     downloaded_items: list[BatchDeedItem],
+    stage1_cursor: dict | None = None,
 ) -> None:
     cells = dl_open_volume(page, record)
-    for status in list_order:
+    start_idx = int((stage1_cursor or {}).get("list_idx", 0))
+    for list_idx in range(start_idx, len(list_order)):
+        if stage1_cursor is not None:
+            stage1_cursor["list_idx"] = list_idx
+        status = list_order[list_idx]
         list_failures = 0
         while True:
             control.check_stop()
@@ -250,6 +349,8 @@ def _stage1_download_volume(
                 return
             if not getattr(out, "reused_pdf", False):
                 cells = _go_back_to_search_index(page, record, cells)
+    if stage1_cursor is not None:
+        stage1_cursor["list_idx"] = len(list_order)
 
 
 def _open_deed_form_on_search_index(page, item: BatchDeedItem) -> None:
@@ -290,28 +391,19 @@ def _ensure_search_index_after_fill(
     *,
     failed: bool = False,
 ) -> None:
-    try:
-        if page.locator("#deed_status").is_visible() and not page.locator("#addVolumeBtn").is_visible():
-            return
-    except Exception:
-        pass
+    if session_lost(page):
+        raise SessionLost("Session lost while returning to Search Index")
+    if _is_search_index_ready(page):
+        return
 
     if failed:
         _go_back_to_search_index(page, record, search_index_timeout_ms=search_index_timeout_ms)
         return
 
     try:
-        if page.locator("#addVolumeBtn").is_visible():
-            back = page.locator("#backbtn:visible")
-            (back.first if back.count() else page.locator("button:visible", has_text="Back").first).click()
-        deadline = time.monotonic() + search_index_timeout_ms / 1000
-        while time.monotonic() < deadline:
-            if page.locator("#deed_status").is_visible() and not page.locator("#addVolumeBtn").is_visible():
-                return
-            if "digitize/metaDataCreation" in page.url and page.locator("#searchInput").is_visible():
-                dl_open_volume(page, record)
-                return
-            page.wait_for_timeout(250)
+        _go_back_to_search_index(page, record, search_index_timeout_ms=search_index_timeout_ms)
+    except SessionLost:
+        raise
     except Exception:
         pass
     return_to_list(page)
@@ -358,22 +450,31 @@ def _fill_batch_items(
     max_relogins: int,
     search_index_timeout_ms: int,
     relogins: int,
+    initial_volume_sig: str | None = None,
+    active_sig_out: dict | None = None,
 ) -> tuple[int, int]:
-    """Run Stage 3B portal form filling for `enriched_items`. Returns (filled_count, relogins)."""
+    """Run Stage 3B portal form filling for `enriched_items`, resuming exact volume/deed on SessionLost."""
     if not enriched_items:
         return 0, relogins
 
     control.set_phase("running", mode="Batch Stage 3: Filling Forms")
     log(f"=== Stage 3B: Filling {len(enriched_items)} deed(s) on portal ===")
-    current_volume_sig = None
+    current_volume_sig = initial_volume_sig
     failures_in_row = 0
     filled_count = 0
 
-    for item in enriched_items:
+    idx = 0
+    while idx < len(enriched_items):
+        item = enriched_items[idx]
+        if tracker._key(item.sig, item.deed) in tracker.processed:
+            idx += 1
+            continue
+
         control.check_stop()
         set_context(volume=item.sig, deed=item.deed)
         started = time.time()
         failed = False
+        recovered_session = False
         outcome = "unknown"
         pages = f"{item.values['page_from']}-{item.values['page_to']}"
         notes: list[str] = []
@@ -383,6 +484,10 @@ def _fill_batch_items(
                 return_to_list(page)
                 dl_open_volume(page, item.record)
                 current_volume_sig = item.sig
+            else:
+                _go_back_to_search_index(page, item.record, search_index_timeout_ms=search_index_timeout_ms)
+            if active_sig_out is not None:
+                active_sig_out["sig"] = current_volume_sig
 
             _open_deed_form_on_search_index(page, item)
 
@@ -434,37 +539,57 @@ def _fill_batch_items(
                 outcome = "filled_manual"
                 filled_count += 1
 
+        except SessionLost:
+            recovered_session = True
+            relogins += 1
+            if relogins > max_relogins:
+                raise StopRun(f"Logged out {relogins} times during Stage 3, stopping")
+            log(
+                f"Session lost during Stage 3B at active volume {item.sig} (year {item.record['volume_year']}), "
+                f"deed {item.deed}. Re-logging in and resuming exact volume/deed."
+            )
+            if not login(page, force=True):
+                raise StopRun("Could not log in again after session loss.")
+            current_volume_sig = None
+        except StopRun:
+            raise
         except SubmitUnconfirmed as exc:
             state.mark(item.sig, item.deed, "needs_review", f"SUBMIT UNCONFIRMED: {exc}"[:280])
             outcome, failed = "needs_review (SUBMIT UNCONFIRMED)", True
-        except (StopRun, SessionLost):
-            raise
         except Exception as exc:
             if session_lost(page):
+                recovered_session = True
                 relogins += 1
                 if relogins > max_relogins:
                     raise StopRun(f"Logged out {relogins} times during Stage 3, stopping")
-                log("Session lost during Stage 3 fill. Logging in again.")
+                log(
+                    f"Session lost during Stage 3B at active volume {item.sig} (year {item.record['volume_year']}), "
+                    f"deed {item.deed}. Re-logging in and resuming exact volume/deed."
+                )
                 if not login(page, force=True):
                     raise StopRun("Could not log in again after session loss.")
                 current_volume_sig = None
-                failed = True
             else:
                 log(f"Batch Fill failed for deed {item.deed}: {exc!r}")
                 state.mark(item.sig, item.deed, "needs_review", f"fill failed: {exc!r}"[:280])
                 outcome, failed = f"needs_review ({exc!r})"[:80], True
         finally:
-            log(
-                f"Deed summary: deed={item.deed} list={STATUS_NAME[item.list_status]} pages={pages} "
-                f"review_notes={notes or 'none'} outcome={outcome} seconds={time.time() - started:.1f}"
-            )
-            _ensure_search_index_after_fill(
-                page,
-                item.record,
-                search_index_timeout_ms,
-                failed=(failed or outcome.startswith("needs_review")),
-            )
+            if not recovered_session:
+                log(
+                    f"Deed summary: deed={item.deed} list={STATUS_NAME[item.list_status]} pages={pages} "
+                    f"review_notes={notes or 'none'} outcome={outcome} seconds={time.time() - started:.1f}"
+                )
+                _ensure_search_index_after_fill(
+                    page,
+                    item.record,
+                    search_index_timeout_ms,
+                    failed=(failed or outcome.startswith("needs_review")),
+                )
 
+        if recovered_session:
+            continue
+
+        idx += 1
         failures_in_row = failures_in_row + 1 if failed else 0
         if failures_in_row >= max_failures:
             raise StopRun(f"{failures_in_row} deeds failed in a row during Stage 3, stopping")
@@ -551,6 +676,7 @@ def run_batch(
         log("=== Stage 1/3: Downloading deed PDFs (extraction disabled) ===")
         opened_volumes = 0
         missed_volumes: list[str] = []
+        active_volume_sig: str | None = None
         for record in records:
             sig = volume_signature(
                 record["registration_office"],
@@ -570,6 +696,7 @@ def run_batch(
             log(f"Stage 1 volume: {sig}")
             if opened_volumes > 0 and LIST_URL_PART not in str(getattr(page, "url", "")):
                 return_to_list(page)
+            stage1_cursor = {"list_idx": 0}
             while True:
                 try:
                     _stage1_download_volume(
@@ -580,19 +707,41 @@ def run_batch(
                         list_order,
                         resolved_target,
                         downloaded_items,
+                        stage1_cursor=stage1_cursor,
                     )
                     opened_volumes += 1
                     volumes_visited += 1
+                    active_volume_sig = sig
                     break
                 except SessionLost:
+                    tracker.release_in_flight()
                     relogins += 1
                     if relogins > max_relogins:
                         raise StopRun(f"Logged out {relogins} times during Stage 1, stopping")
-                    log("Session lost during Stage 1. Logging in again and resuming.")
+                    cur_list = list_order[min(stage1_cursor["list_idx"], len(list_order) - 1)]
+                    log(
+                        f"Session lost during Stage 1 at active volume {sig} "
+                        f"(year {record['volume_year']}, list={cur_list}). "
+                        "Re-logging in and resuming exact volume/year/deed."
+                    )
                     if not login(page, force=True):
                         raise StopRun("Could not log in again after session was lost.")
+                    return_to_list(page)
                 except Exception as exc:
                     if session_lost(page):
+                        tracker.release_in_flight()
+                        relogins += 1
+                        if relogins > max_relogins:
+                            raise StopRun(f"Logged out {relogins} times during Stage 1, stopping")
+                        cur_list = list_order[min(stage1_cursor["list_idx"], len(list_order) - 1)]
+                        log(
+                            f"Session lost during Stage 1 at active volume {sig} "
+                            f"(year {record['volume_year']}, list={cur_list}). "
+                            "Re-logging in and resuming exact volume/year/deed."
+                        )
+                        if not login(page, force=True):
+                            raise StopRun("Could not log in again after session was lost.")
+                        return_to_list(page)
                         continue
                     if _is_not_found_error(exc):
                         missed_volumes.append(sig)
@@ -633,6 +782,12 @@ def run_batch(
             for item in downloaded_items
             if not (item.pdf_path.parent / f"{item.pdf_path.stem}_extracted.json").exists()
         ]
+        already_extracted_count = len(downloaded_items) - len(unprocessed_pdfs)
+        if already_extracted_count:
+            log(
+                f"Stage 2: skipping extraction for {already_extracted_count} deed(s) that already have "
+                "*_extracted.json; proceeding directly to Stage 3 for those deeds."
+            )
         failed_pdf_map: dict[Path, str] = {}
         total_extracted = 0
         if unprocessed_pdfs:
@@ -681,6 +836,7 @@ def run_batch(
                 retry_last_items.append(it)
 
         filled_count = 0
+        volume_state = {"sig": active_volume_sig}
         if enriched_items:
             # ==============================================================
             # STAGE 3B: Portal Form Filling using Processed Deeds JSON
@@ -696,6 +852,8 @@ def run_batch(
                 max_relogins=max_relogins,
                 search_index_timeout_ms=search_index_timeout_ms,
                 relogins=relogins,
+                initial_volume_sig=volume_state["sig"],
+                active_sig_out=volume_state,
             )
             filled_count += first_filled
 
@@ -750,6 +908,8 @@ def run_batch(
                         max_relogins=max_relogins,
                         search_index_timeout_ms=search_index_timeout_ms,
                         relogins=relogins,
+                        initial_volume_sig=volume_state["sig"],
+                        active_sig_out=volume_state,
                     )
                     filled_count += retry_filled
 

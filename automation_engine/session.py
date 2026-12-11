@@ -8,9 +8,19 @@ class StopRun(RuntimeError):
 
 def session_lost(page):
     try:
-        url = page.url
-        if "users/login" in url or "sessionTimeout" in url:
-            return True
+        url = getattr(page, "url", None)
+        if isinstance(url, str):
+            low = url.lower()
+            if "users/login" in low or "sessiontimeout" in low:
+                return True
+        try:
+            if (
+                page.locator("#user_name").is_visible() is True
+                and page.locator("#txtCaptcha").is_visible() is True
+            ):
+                return True
+        except Exception:
+            pass
         return not page.evaluate("sessionStorage.getItem('token')")
     except Exception:
         return False

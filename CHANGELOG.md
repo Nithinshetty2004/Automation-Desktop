@@ -7,6 +7,32 @@
 - The Master-gated Explorer opens at the repository in development and the selected runtime-data folder in packaged builds, avoiding the installed DLL directory.
 - The notification center displays individual cards with read/unread state and a Mark as read action; the top-bar count shows unread notifications.
 
+## [1.0.2] - 2026-12-11
+
+### Added — Batch Execution Mode (Automation Tab)
+- Added a 3-stage **Batch Execution** pipeline (Stage 1: PDF-only download → Stage 2: Gemini Batch API extraction → Stage 3: Thana lookup, page assignment, and portal form filling), leaving the existing Normal Worklist synchronous flow untouched.
+- Supports optional deed count override in the UI (defaults to all configured `.env` volumes when unset).
+
+### Added — Chunked Parallel Gemini Batch API & Explicit Prompt Caching
+- Mandatory explicit prompt caching (`TTL = 86400s`) with Batch-tier pricing, usage CSV telemetry (`_batch`), and USD/INR cost reporting.
+- Configurable `BATCH_CHUNK_SIZE` (default `50`): splits large runs into parallel Batch API chunks sharing a **single** explicit prompt cache, deleted only once after all chunks complete.
+- Added transient network retry logic (up to 2 retries with backoff) on file upload, batch job creation, and polling.
+- Added detailed step-by-step progress logging for JSONL size, upload timing, poll counts/elapsed time/request progress, and result downloads.
+
+### Changed — Worklist Sorting & `ONLY_YEAR` Filtering (`worklist.py`)
+- Sorted volumes by **Volume Year descending**, then **Volume Number ascending** within each year.
+- Added `ONLY_YEAR` `.env` support for exact `(volume, year)` matching, with automatic fallback to the next descending year if a volume is not present on the portal.
+
+### Changed — Navigation & Page Number Assignment
+- Switched Stage 1 post-download and failed-deed recovery to Chrome's native Back (`page.go_back()`) for near-instant return to Search Index.
+- Replaced Gemini-extracted page numbers with sequential PDF-page-count assignment per `(volume, year)` and random fallback below the portal's page limit on conflict.
+
+### Improved — Recovery, Reuse & Session Handling
+- Re-runs now prioritize and reuse previously downloaded, unsubmitted local PDFs first and skip Stage 2 re-extraction when `<stem>_extracted.json` already exists.
+- Faster mid-run session logout detection, in-memory CAPTCHA OCR model caching for faster re-login, and exact `(office, year, volume, book, deed)` resume without restarting from the top of the worklist.
+- Replaced fixed form-filling sleeps across Index, Party, Property, and Submit with event-driven Playwright waits (`page.expect_response` HTTP `200 OK` confirmation on Index save, Party/Property row adds, `user/v2/village/listv2`, and `meta-data/v1/request/create`) while preserving DOM/input verification.
+- Eliminated the Stage 3B initial volume reopen by using a 4-step Search Index fallback chain (`already on Search Index` → Chrome native Back → portal Back button → last-resort volume reopen).
+
 ## [1.0.1] - 2026-12-09
 
 ### Fixes

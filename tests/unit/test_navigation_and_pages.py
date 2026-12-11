@@ -172,6 +172,83 @@ class NativeBackNavigationTests(unittest.TestCase):
         self.assertEqual(go_back_calls, ["domcontentloaded"])
         r_reopen.assert_not_called()
 
+    def test_go_back_to_search_index_4step_fallback_chain(self):
+        record = {"registration_office": "Purnea Sadar", "volume_year": "1990", "volume_no": "5", "book_no": "1"}
+
+        class _ChainPage:
+            url = "https://portal/digitize/metaDataCreation"
+
+            def __init__(self, mode: str):
+                self.mode = mode  # 'already' | 'native_back' | 'portal_back' | 'reopen'
+                self.form_open = mode != "already"
+                self.go_back_calls = 0
+                self.portal_back_clicks = 0
+
+            def go_back(self, wait_until=None):
+                self.go_back_calls += 1
+                if self.mode == "native_back":
+                    self.form_open = False
+                elif self.mode == "reopen":
+                    raise RuntimeError("browser history unavailable")
+
+            def locator(self, selector, **_kw):
+                if selector in ("#deed_status", "#deed_no"):
+                    return _FakeLoc(visible=not self.form_open)
+                if selector == "#addVolumeBtn":
+                    return _FakeLoc(visible=self.form_open)
+                if selector == "#backbtn:visible":
+                    if self.mode == "portal_back":
+                        parent = self
+
+                        class _PortalBack(_FakeLoc):
+                            def click(self, timeout=None):
+                                parent.portal_back_clicks += 1
+                                parent.form_open = False
+
+                        return _PortalBack(visible=True)
+                    return _FakeLoc(visible=False)
+                return _FakeLoc(visible=False)
+
+            def wait_for_timeout(self, _ms):
+                return None
+
+        # Step 1: already on Search Index -> no back calls, no reopen
+        p1 = _ChainPage("already")
+        with mock.patch.object(batch_runner, "return_to_list") as ret_m, \
+             mock.patch.object(batch_runner, "dl_open_volume") as open_m:
+            batch_runner._go_back_to_search_index(p1, record, search_index_timeout_ms=600)
+        self.assertEqual(p1.go_back_calls, 0)
+        ret_m.assert_not_called()
+        open_m.assert_not_called()
+
+        # Step 2: Chrome native Back succeeds
+        p2 = _ChainPage("native_back")
+        with mock.patch.object(batch_runner, "return_to_list") as ret_m, \
+             mock.patch.object(batch_runner, "dl_open_volume") as open_m:
+            batch_runner._go_back_to_search_index(p2, record, search_index_timeout_ms=600)
+        self.assertEqual(p2.go_back_calls, 1)
+        self.assertEqual(p2.portal_back_clicks, 0)
+        ret_m.assert_not_called()
+        open_m.assert_not_called()
+
+        # Step 3: Chrome native Back stays on form -> falls back to portal Back button
+        p3 = _ChainPage("portal_back")
+        with mock.patch.object(batch_runner, "return_to_list") as ret_m, \
+             mock.patch.object(batch_runner, "dl_open_volume") as open_m:
+            batch_runner._go_back_to_search_index(p3, record, search_index_timeout_ms=600)
+        self.assertEqual(p3.go_back_calls, 1)
+        self.assertEqual(p3.portal_back_clicks, 1)
+        ret_m.assert_not_called()
+        open_m.assert_not_called()
+
+        # Step 4: both Back steps fail -> last-resort reopen volume
+        p4 = _ChainPage("reopen")
+        with mock.patch.object(batch_runner, "return_to_list") as ret_m, \
+             mock.patch.object(batch_runner, "dl_open_volume") as open_m:
+            batch_runner._go_back_to_search_index(p4, record, search_index_timeout_ms=600)
+        ret_m.assert_called_once()
+        open_m.assert_called_once()
+
 
 class SequentialAndRandomPageNumberTests(unittest.TestCase):
     def setUp(self):

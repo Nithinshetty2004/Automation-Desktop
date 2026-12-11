@@ -340,7 +340,7 @@ class EnvTab(QWidget):
             return "Processing Limits"
         if key == "AUTO_CAPTCHA":
             return "CAPTCHA"
-        if key.startswith("GEMINI_") or key in {"CACHE_PROMPT", "CACHE_HOURS"}:
+        if key.startswith("GEMINI_") or key in {"CACHE_PROMPT", "CACHE_HOURS", "BATCH_CHUNK_SIZE"}:
             return "AI / Gemini"
         if key in {"DEBUG_PORT", "CHROME_PROFILE_DIR", "CHROME_PATH"}:
             return "Browser Configuration"

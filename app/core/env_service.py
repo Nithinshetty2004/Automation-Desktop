@@ -220,6 +220,7 @@ KNOWN_SPECS: dict[str, FieldSpec] = {
     "GEMINI_MODEL": FieldSpec("GEMINI_MODEL", FieldType.STR, default="gemini-3.8-flash"),
     "CACHE_PROMPT": FieldSpec("CACHE_PROMPT", FieldType.BOOL, default="true"),
     "CACHE_HOURS": FieldSpec("CACHE_HOURS", FieldType.FLOAT, default="1", min_value=0.001, allow_empty=False),
+    "BATCH_CHUNK_SIZE": FieldSpec("BATCH_CHUNK_SIZE", FieldType.INT, default="50", min_value=1, allow_empty=False),
 }
 
 _SECRET_PATTERN = re.compile(r"(PASSWORD|API_KEY|SECRET|TOKEN|PRIVATE_KEY|ACCESS_KEY)", re.IGNORECASE)
