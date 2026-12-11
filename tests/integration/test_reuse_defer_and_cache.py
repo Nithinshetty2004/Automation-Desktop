@@ -184,6 +184,7 @@ class ReusePdfAndDeferExtractionTests(unittest.TestCase):
              mock.patch.object(deed, "OUT_DIR", out_dir), \
              mock.patch.object(runner, "OUT_DIR", out_dir), \
              mock.patch.object(runner, "LIST_ORDER", ("P",)), \
+             mock.patch.object(runner, "MAX_DEEDS", 0), \
              mock.patch.object(runner, "AUTO_SUBMIT", True), \
              mock.patch.object(deed, "reload_list", side_effect=fake_reload_list), \
              mock.patch.object(runner, "reload_list", side_effect=fake_reload_list), \

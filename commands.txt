@@ -303,7 +303,16 @@ After either option finishes in GitHub Actions (green check mark), confirm that
 Automation-Setup.exe, latest.json, SHA256SUMS.txt, and CHANGELOG.md appear
 under GitHub -> Releases for that version tag (for example v1.0.1 or v1.0.2).
 
-git tag -d v1.0.1 2>$null
-git push origin --delete v1.0.1 2>$null
-git tag -a v1.0.1 -m "Release v1.0.1"
-git push origin v1.0.1
+Re-run failed version release
+git push origin HEAD
+git tag -d v1.0.2 2>$null
+git push origin --delete v1.0.2 2>$null
+git tag -a v1.0.2 -m "Release v1.0.2"
+git push origin v1.0.2
+
+Release the next version
+git add -A
+git commit -m "Release v1.0.2"
+git push origin HEAD
+git tag -a v1.0.2 -m "Release v1.0.2"
+git push origin v1.0.2

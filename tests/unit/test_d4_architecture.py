@@ -280,9 +280,10 @@ class D4ArchitectureTests(unittest.TestCase):
             self.assertIn("Verified 70 module imports cleanly.", proc.stdout)
 
             # Runtime credential check raises StopRun only when login / run starts
+            login_cfg = sys.modules.get(login.get_portal_credentials.__module__, config)
             with mock.patch.dict(os.environ, {"AUTOMATION_HOME": str(Path(tmp) / "empty_data")}, clear=False), \
-                 mock.patch.object(config, "USERNAME", ""), \
-                 mock.patch.object(config, "PASSWORD", ""), \
+                 mock.patch.object(login_cfg, "USERNAME", ""), \
+                 mock.patch.object(login_cfg, "PASSWORD", ""), \
                  mock.patch.object(login, "USERNAME", ""), \
                  mock.patch.object(login, "PASSWORD", ""):
                 os.environ.pop("PORTAL_USERNAME", None)
@@ -291,10 +292,13 @@ class D4ArchitectureTests(unittest.TestCase):
                     login.login(mock.MagicMock(evaluate=mock.Mock(return_value=None)), force=True)
 
             # Runtime Chrome check raises StopRun only when launching Chrome without CHROME_PATH
+            browser_cfg = sys.modules.get(browser.get_chrome_path.__module__, config)
             with mock.patch.dict(os.environ, {"AUTOMATION_HOME": str(Path(tmp) / "empty_data")}, clear=False), \
                  mock.patch.object(browser, "CHROME_PATH", ""), \
                  mock.patch.object(browser, "_cdp_up", return_value=False), \
-                 mock.patch.object(config, "_find_chrome", return_value=""):
+                 mock.patch.object(browser.subprocess, "Popen", side_effect=AssertionError("Chrome must not launch")), \
+                 mock.patch.object(browser_cfg, "_find_chrome", return_value=""):
+                os.environ.pop("CHROME_PATH", None)
                 with self.assertRaisesRegex(StopRun, "Chrome not found"):
                     browser.launch_or_attach(mock.MagicMock())
 
