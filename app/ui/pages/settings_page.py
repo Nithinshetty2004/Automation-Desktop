@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.preferences import (
-    ACCENT_PALETTE, PreferencesService, UserPreferences, VALID_PAGE_SIZES,
+    ACCENT_PALETTE, PreferencesService, THEME_PALETTE, UserPreferences, VALID_PAGE_SIZES,
 )
 from ...core.paths import APP_NAME
 from ...core.data_location import (
@@ -49,6 +49,11 @@ class SettingsPage(QWidget):
         root.addWidget(scroll, 1)
         scroll.setWidget(content)
 
+        self.theme_combo = QComboBox()
+        self.theme_combo.setMaximumWidth(320)
+        for name, key in THEME_PALETTE:
+            self.theme_combo.addItem(name, key)
+
         self.accent_combo = QComboBox()
         self.accent_combo.setMaximumWidth(280)
         for name, color, _hover in ACCENT_PALETTE:
@@ -72,6 +77,7 @@ class SettingsPage(QWidget):
         visual_form = QFormLayout()
         visual_form.setHorizontalSpacing(24)
         visual_form.setVerticalSpacing(10)
+        visual_form.addRow("UI color theme", self.theme_combo)
         visual_form.addRow("Accent color", self.accent_combo)
         visual_card.layout().addLayout(visual_form)
         content_layout.addWidget(visual_card)
@@ -146,6 +152,7 @@ class SettingsPage(QWidget):
         root.addLayout(footer)
 
         self._set_controls(self._saved)
+        self.theme_combo.currentIndexChanged.connect(self._update_dirty_state)
         self.accent_combo.currentIndexChanged.connect(self._update_dirty_state)
         self.page_size.currentIndexChanged.connect(self._update_dirty_state)
         self.terminal_font.valueChanged.connect(self._update_dirty_state)
@@ -233,6 +240,8 @@ class SettingsPage(QWidget):
         return card
 
     def _set_controls(self, prefs: UserPreferences) -> None:
+        theme_index = self.theme_combo.findData(prefs.ui_theme)
+        self.theme_combo.setCurrentIndex(max(0, theme_index))
         accent_index = self.accent_combo.findData(prefs.accent_color)
         self.accent_combo.setCurrentIndex(max(0, accent_index))
         self.sidebar_collapsed.setChecked(prefs.sidebar_collapsed)
@@ -247,6 +256,7 @@ class SettingsPage(QWidget):
     def _current_preferences(self) -> UserPreferences:
         return UserPreferences(
             accent_color=str(self.accent_combo.currentData()),
+            ui_theme=str(self.theme_combo.currentData()),
             sidebar_collapsed=self.sidebar_collapsed.isChecked(),
             notifications_enabled=self.notifications_enabled.isChecked(),
             toast_worker_events=self.worker_notifications.isChecked(),

@@ -91,8 +91,20 @@ class D2UiTests(unittest.TestCase):
         self.assertIsInstance(rows["ONLY_VOLUMES"].widget, QLineEdit)
 
     def test_settings_are_saved_as_user_preferences_and_applied(self):
+        from app.ui.theme.theme_manager import ThemeManager
+
         settings = self.win.settings_page
+        self.assertEqual(self.win.preferences.ui_theme, "default")
+        self.assertEqual(settings.theme_combo.currentData(), "default")
+
+        # Classic default uses exact #F5F7FA / #FFFFFF without frosted glass gradient
+        default_qss = ThemeManager("#2563EB", "default").build_qss()
+        self.assertIn("background-color: #F5F7FA;", default_qss)
+        self.assertIn("background-color: #FFFFFF;", default_qss)
+        self.assertNotIn("{{BG_APP}}", default_qss)
+
         self.win.navigate_page("settings")
+        settings.theme_combo.setCurrentIndex(settings.theme_combo.findData("modern_glass"))
         settings.accent_combo.setCurrentIndex(settings.accent_combo.findData("#4F46E5"))
         settings.sidebar_collapsed.setChecked(True)
         settings.page_size.setCurrentIndex(settings.page_size.findData(100))
@@ -100,6 +112,7 @@ class D2UiTests(unittest.TestCase):
         settings.save()
 
         saved = self.win.preferences_service.load()
+        self.assertEqual(saved.ui_theme, "modern_glass")
         self.assertEqual(saved.accent_color, "#4F46E5")
         self.assertTrue(saved.sidebar_collapsed)
         self.assertEqual(saved.default_page_size, 100)
@@ -107,6 +120,12 @@ class D2UiTests(unittest.TestCase):
         self.assertEqual(saved.last_page, "settings")
         self.assertTrue(self.win.sidebar.is_collapsed)
         self.assertEqual(self.win.deeds_tab._page_size, 100)
+        self.assertEqual(self.win.theme_manager.ui_theme, "modern_glass")
+        modern_qss = self.win.theme_manager.build_qss()
+        self.assertIn("qlineargradient", modern_qss)
+        self.assertIn("rgba(255, 255, 255, 226)", modern_qss)
+        self.assertNotIn("{{BG_APP}}", modern_qss)
+        self.assertNotIn("{{CARD_RADIUS}}", modern_qss)
         self.assertNotIn("accent_color", (self.home / ".env").read_text(encoding="utf-8"))
 
     def test_security_page_master_unlock_and_manual_lock(self):

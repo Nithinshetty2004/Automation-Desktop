@@ -470,7 +470,7 @@ class MainWindow(QMainWindow):
         )
         self.preferences_service = PreferencesService(self.ctl.paths.home)
         self.preferences: UserPreferences = self.preferences_service.load()
-        self.theme_manager = ThemeManager(self.preferences.accent_color)
+        self.theme_manager = ThemeManager(self.preferences.accent_color, self.preferences.ui_theme)
         app = QApplication.instance()
         if app is not None:
             self.theme_manager.apply(app)
@@ -673,7 +673,7 @@ class MainWindow(QMainWindow):
 
     def _apply_preferences(self, prefs: UserPreferences) -> None:
         self.preferences = prefs
-        self.theme_manager.set_accent(prefs.accent_color, QApplication.instance())
+        self.theme_manager.set_theme(prefs.accent_color, prefs.ui_theme, QApplication.instance())
         self.sidebar.set_accent(prefs.accent_color)
         self.sidebar.set_collapsed(prefs.sidebar_collapsed, emit=False)
         self.toast_manager.enabled = prefs.notifications_enabled

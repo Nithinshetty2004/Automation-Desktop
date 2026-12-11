@@ -7,6 +7,17 @@
 - The Master-gated Explorer opens at the repository in development and the selected runtime-data folder in packaged builds, avoiding the installed DLL directory.
 - The notification center displays individual cards with read/unread state and a Mark as read action; the top-bar count shows unread notifications.
 
+## [1.0.3] - 2026-12-11
+
+### Added — Optional Modern Glass UI Color Themes (Settings)
+- Added selectable UI color combinations under **Settings → Appearance → UI color theme**: **Modern Glass Cover (Frosted Slate)**, **Modern Nordic Glass (Emerald Mist)**, and **Modern Porcelain Glass (Warm Ivory)**.
+- Preserved **Default Light (Classic)** (`default`) as the untouched default visual style; modern glass presets apply across the entire desktop application only when selected and saved by the user.
+
+### Fixed — In-App Updater & TLS Verification
+- Fixed Windows updater helper launch flags (`CREATE_NO_WINDOW` without `DETACHED_PROCESS`), added real 1-second PID wait ticks (`ping -n 2 127.0.0.1`), 2-second handle-release settle, `start /wait ""` Inno Setup execution with `/FORCECLOSEAPPLICATIONS`, `apply_update.log` diagnostics, and `QApplication.quit()` on restart.
+- Automatically delete the newly downloaded setup `.exe` once post-update startup confirms the upgrade succeeded (while preserving rollback copies and user `data/`).
+- Configured HTTPS update manifest/release checks and installer downloads to use an OS + `certifi` CA SSL context and bundled `certifi` package data in Nuitka standalone builds to prevent `SSL: CERTIFICATE_VERIFY_FAILED` on target Windows computers.
+
 ## [1.0.2] - 2026-12-11
 
 ### Added — Batch Execution Mode (Automation Tab)
