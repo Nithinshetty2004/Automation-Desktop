@@ -50,6 +50,7 @@ class NuitkaPackagingTests(unittest.TestCase):
             low_memory=True,
         )
         self.assertIn("--standalone", cmd)
+        self.assertIn("--include-package-data=certifi", cmd)
         self.assertIn("--lto=no", cmd)
         self.assertIn("--low-memory", cmd)
         self.assertIn("--jobs=4", cmd)

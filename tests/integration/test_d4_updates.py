@@ -606,6 +606,30 @@ class UpdateSystemTests(unittest.TestCase):
         self.assertTrue(ok_rb.succeeded)
         self.assertIn("rolled back", ok_rb.message.lower())
 
+    def test_https_update_requests_pass_verified_certifi_ssl_context(self):
+        import ssl
+        import urllib.request
+        from app.core.update_manifest import build_ssl_context, open_url
+
+        ctx = build_ssl_context()
+        self.assertIsInstance(ctx, ssl.SSLContext)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        self.assertGreater(ctx.cert_store_stats().get("x509_ca", 0), 50)
+
+        captured_contexts = []
+
+        def fake_urlopen(req, timeout=15.0, context=None):
+            captured_contexts.append(context)
+            return mock.MagicMock()
+
+        req = urllib.request.Request("https://github.com/example/releases/latest/download/latest.json")
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            open_url(req, timeout_s=10.0)
+        self.assertEqual(len(captured_contexts), 1)
+        self.assertIsInstance(captured_contexts[0], ssl.SSLContext)
+        self.assertEqual(captured_contexts[0].verify_mode, ssl.CERT_REQUIRED)
+
 
 def compute_sha256_bytes(data: bytes) -> str:
     import hashlib

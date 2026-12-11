@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .update_manifest import sanitize_url_for_log, validate_download_url
+from .update_manifest import open_url, sanitize_url_for_log, validate_download_url
 
 
 class DownloadError(RuntimeError):
@@ -77,7 +77,7 @@ def download_installer(
 
         req = urllib.request.Request(validated_url, headers=req_headers, method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with open_url(req, timeout_s=timeout_s) as resp:
                 status = getattr(resp, "status", 200)
                 if status == 200 and existing_bytes > 0:
                     # Server ignored Range; restart clean from offset 0

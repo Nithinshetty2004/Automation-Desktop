@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import inspect
 import json
+import os
 import re
+import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -11,6 +14,36 @@ from .version_service import parse_semver
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _PLACEHOLDER_HASHES = frozenset({"0" * 64, "f" * 64})
+
+
+def build_ssl_context() -> ssl.SSLContext:
+    """Build an SSLContext combining OS trust store and certifi's CA bundle."""
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+
+        cafile = certifi.where()
+        if cafile and os.path.isfile(cafile):
+            ctx.load_verify_locations(cafile=cafile)
+    except Exception:
+        pass
+    return ctx
+
+
+def open_url(req: urllib.request.Request, timeout_s: float):
+    """Open `req` with `build_ssl_context()` for HTTPS while staying compatible with test stubs."""
+    url = str(getattr(req, "full_url", "") or "")
+    if url.lower().startswith("https://"):
+        ctx = build_ssl_context()
+        try:
+            sig = inspect.signature(urllib.request.urlopen)
+            if "context" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return urllib.request.urlopen(req, timeout=timeout_s, context=ctx)
+        except (TypeError, ValueError):
+            pass
+    return urllib.request.urlopen(req, timeout=timeout_s)
 
 
 class ManifestValidationError(ValueError):
@@ -132,7 +165,7 @@ def fetch_manifest(
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(validated_url, headers=req_headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    with open_url(req, timeout_s=timeout_s) as resp:
         status = getattr(resp, "status", 200)
         if status >= 400:
             raise urllib.error.HTTPError(validated_url, status, "HTTP error", resp.headers, None)
@@ -146,7 +179,7 @@ def _fetch_json_or_text(url: str, headers: dict[str, str] | None = None, timeout
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(validated_url, headers=req_headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    with open_url(req, timeout_s=timeout_s) as resp:
         status = getattr(resp, "status", 200)
         if status >= 400:
             raise urllib.error.HTTPError(validated_url, status, "HTTP error", resp.headers, None)

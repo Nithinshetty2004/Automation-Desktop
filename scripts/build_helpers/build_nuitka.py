@@ -194,6 +194,7 @@ def build_nuitka_command(
         "--include-package-data=pymupdf",
         "--include-package-data=openpyxl",
         "--include-package-data=google.genai",
+        "--include-package-data=certifi",
         "--include-distribution-metadata=google-genai",
         "--include-distribution-metadata=playwright",
         "--include-distribution-metadata=ddddocr",
