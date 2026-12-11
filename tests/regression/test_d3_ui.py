@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from PySide6.QtCore import QThreadPool  # noqa: E402
 from PySide6.QtWidgets import QApplication, QDialog, QMessageBox  # noqa: E402
 
 from app.core import access  # noqa: E402
@@ -32,7 +33,7 @@ class D3UiTests(unittest.TestCase):
         cls.app = _app()
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.home = Path(self._tmp.name)
         (self.home / ".env").write_text(
             "PORTAL_USERNAME='u1'\n"
@@ -69,7 +70,12 @@ class D3UiTests(unittest.TestCase):
 
     def tearDown(self):
         self.win.timer.stop()
+        self.win.files_tab.shutdown()
+        self.win.safe_restart.shutdown()
         self.win.close()
+        self.win.deleteLater()
+        self.app.processEvents()
+        QThreadPool.globalInstance().waitForDone(1500)
         self.app.processEvents()
         self._tmp.cleanup()
 
