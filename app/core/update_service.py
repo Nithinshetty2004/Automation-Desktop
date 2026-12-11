@@ -160,7 +160,9 @@ class UpdateService:
         )
         if self.post_update_outcome.had_pending:
             self._status.last_result = self.post_update_outcome.message
-            if not self.post_update_outcome.succeeded:
+            if self.post_update_outcome.succeeded:
+                self._refresh_rollback_catalog_locked()
+            else:
                 self._status.state = UpdateState.FAILED
                 self._status.error_message = self.post_update_outcome.message
             self._save_persisted_state()

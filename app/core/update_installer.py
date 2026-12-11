@@ -212,6 +212,54 @@ def record_pending_update(
     return pending
 
 
+def _cleanup_applied_installer(
+    updates_dir: Path,
+    installer_str: str,
+    logger=None,
+    system_id: str = "",
+) -> bool:
+    """Delete the downloaded update installer `.exe` after verifying the update succeeded."""
+    raw = (installer_str or "").strip()
+    if not raw:
+        return False
+    root = Path(updates_dir).resolve()
+    prev_dir = (root / "previous").resolve()
+    try:
+        inst = Path(raw).resolve()
+        inst.relative_to(root)
+    except (OSError, ValueError):
+        return False
+    if inst.parent == prev_dir:
+        return False
+
+    deleted = False
+    if inst.is_file():
+        try:
+            inst.unlink(missing_ok=True)
+            deleted = not inst.exists()
+        except OSError:
+            deleted = False
+
+    marker = root / "current_installer.txt"
+    if marker.is_file():
+        try:
+            cur_raw = marker.read_text(encoding="utf-8").strip()
+            if cur_raw and Path(cur_raw).resolve() == inst:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    if deleted and logger:
+        logger.info(
+            f"Deleted installed update package: {inst.name}",
+            category="system",
+            system_id=system_id or None,
+            step="UpdateCleanup",
+            extra={"deleted_installer": str(inst)},
+        )
+    return deleted
+
+
 def evaluate_post_update_startup(
     current_version: str,
     updates_dir: Path,
@@ -256,6 +304,13 @@ def evaluate_post_update_startup(
         verdict = "updated"
 
     if succeeded:
+        if action == "update":
+            _cleanup_applied_installer(
+                root,
+                str(data.get("installer_path") or ""),
+                logger=logger,
+                system_id=system_id,
+            )
         msg = f"Application {verdict} successfully from {from_ver} to {current_version}."
         if logger:
             logger.info(
@@ -308,6 +363,8 @@ def write_updater_script(
     root.mkdir(parents=True, exist_ok=True)
     script = root / "apply_update.cmd"
     exit_marker = root / "last_install_exit_code.txt"
+    update_log = root / "apply_update.log"
+    setup_log = root / "inno_setup.log"
 
     dir_arg = f' /DIR="{Path(install_dir).resolve()}"' if install_dir else ""
     lines = [
@@ -317,20 +374,28 @@ def write_updater_script(
         f'set INSTALLER="{Path(installer_path).resolve()}"',
         f'set RELAUNCH_EXE="{Path(target_exe).resolve()}"',
         f'set EXIT_FILE="{exit_marker.resolve()}"',
+        f'set UPDATE_LOG="{update_log.resolve()}"',
+        f'set SETUP_LOG="{setup_log.resolve()}"',
         "",
-        "REM Wait up to ~30s for running Automation process to exit cleanly",
+        "echo [%DATE% %TIME%] Waiting for APP_PID=%APP_PID% to exit... > %UPDATE_LOG%",
         "for /L %%i in (1,1,60) do (",
-        '    tasklist /FI "PID eq %APP_PID%" 2>nul | find "%APP_PID%" >nul',
-        "    if errorlevel 1 goto run_setup",
-        "    ping -n 1 -w 500 127.0.0.1 >nul",
+        '    tasklist /FI "PID eq %APP_PID%" /NH 2>nul | find "%APP_PID%" >nul',
+        "    if errorlevel 1 goto settle_before_setup",
+        "    ping -n 2 127.0.0.1 >nul",
         ")",
+        "echo [%DATE% %TIME%] APP_PID=%APP_PID% still running after 60s; forcing UI exit... >> %UPDATE_LOG%",
+        "taskkill /F /PID %APP_PID% >> %UPDATE_LOG% 2>&1",
         "",
-        ":run_setup",
-        f'%INSTALLER% /SILENT /CLOSEAPPLICATIONS /NORESTART /SUPPRESSMSGBOXES{dir_arg}',
+        ":settle_before_setup",
+        "ping -n 3 127.0.0.1 >nul",
+        "echo [%DATE% %TIME%] Running installer %INSTALLER% >> %UPDATE_LOG%",
+        f'start /wait "" %INSTALLER% /SILENT /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /NORESTART /SUPPRESSMSGBOXES /LOG=%SETUP_LOG%{dir_arg}',
         "set INST_RC=%ERRORLEVEL%",
+        "echo [%DATE% %TIME%] Installer exited with code %INST_RC% >> %UPDATE_LOG%",
         "> %EXIT_FILE% echo %INST_RC%",
         "",
-        'if exist %RELAUNCH_EXE% (',
+        "if exist %RELAUNCH_EXE% (",
+        "    echo [%DATE% %TIME%] Relaunching %RELAUNCH_EXE% >> %UPDATE_LOG%",
         '    start "" %RELAUNCH_EXE%',
         ")",
         "endlocal",
@@ -341,11 +406,14 @@ def write_updater_script(
 
 
 def default_script_launcher(script_path: Path) -> None:
-    creation = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     subprocess.Popen(
         ["cmd.exe", "/c", str(script_path)],
         cwd=str(Path(script_path).parent),
         creationflags=creation,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         close_fds=True,
     )
 

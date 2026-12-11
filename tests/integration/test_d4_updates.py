@@ -346,24 +346,37 @@ class UpdateSystemTests(unittest.TestCase):
         self.assertEqual(closed, [True])
         self.assertEqual(len(launched_scripts), 1)
         cmd_text = launched_scripts[0].read_text(encoding="utf-8")
-        self.assertIn("/SILENT /CLOSEAPPLICATIONS /NORESTART", cmd_text)
+        self.assertIn("/SILENT /CLOSEAPPLICATIONS", cmd_text)
+        self.assertIn("/FORCECLOSEAPPLICATIONS /NORESTART", cmd_text)
+        self.assertIn('start /wait "" %INSTALLER%', cmd_text)
+        self.assertIn("ping -n 2 127.0.0.1", cmd_text)
         self.assertTrue((self.updates / "pending_update.json").is_file())
         self.assertTrue((self.home / "worklist.xlsx").is_file())
         self.assertTrue((self.home / "downloads" / "d1" / "file.pdf").is_file())
 
-        # 4. Post-update startup evaluation handles failure & success cleanly
+        # 4. Post-update startup evaluation preserves installer on failure and deletes new .exe on success
         (self.updates / "last_install_exit_code.txt").write_text("1", encoding="utf-8")
         fail_outcome = evaluate_post_update_startup("1.0.0", self.updates, logger=self.logger, system_id="SYS-01")
         self.assertTrue(fail_outcome.had_pending)
         self.assertFalse(fail_outcome.succeeded)
+        self.assertTrue(pe_path.is_file())
 
-        # Success case
-        from app.core.update_installer import record_pending_update
+        # Success case deletes the newly installed setup .exe cleanly while leaving data/ intact
+        from app.core.update_installer import default_script_launcher, record_pending_update
         record_pending_update(self.updates, "1.0.0", "9.9.0", pe_path, system_id="SYS-01")
         (self.updates / "last_install_exit_code.txt").write_text("0", encoding="utf-8")
         ok_outcome = evaluate_post_update_startup("9.9.0", self.updates, logger=self.logger, system_id="SYS-01")
         self.assertTrue(ok_outcome.had_pending)
         self.assertTrue(ok_outcome.succeeded)
+        self.assertFalse(pe_path.exists())
+        self.assertTrue((self.home / "worklist.xlsx").is_file())
+
+        # default_script_launcher never combines CREATE_NO_WINDOW with DETACHED_PROCESS
+        with mock.patch("app.core.update_installer.subprocess.Popen") as popen_mock:
+            default_script_launcher(launched_scripts[0])
+        popen_mock.assert_called_once()
+        cflags = popen_mock.call_args.kwargs.get("creationflags", 0)
+        self.assertFalse(cflags & getattr(__import__("subprocess"), "DETACHED_PROCESS", 0))
 
     def test_release_manifest_generator_and_ui_updates_tab(self):
         fake_setup = self.root / "release_out" / "Automation-Setup.exe"

@@ -705,6 +705,9 @@ class MainWindow(QMainWindow):
     def _close_for_update(self):
         self._updating_restarting = True
         self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
 
     def _on_cancel_restart(self):
         self.safe_restart.cancel_restart()
