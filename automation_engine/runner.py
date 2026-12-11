@@ -117,12 +117,29 @@ def _reopen(page, record):
         raise NavigationError(out.reason)
     return cells
 
-def _ensure_search_index(page, record, cells):
-    """After a deed: stay put if the portal is on Search Index (it reloads there after a submit).
-    Back is clicked only while the deed form is still open (failed deed). Reopen is the last resort."""
+def _ensure_search_index(page, record, cells, failed=False):
+    """After a deed: stay put if on Search Index.
+    For failed deed recovery, use browser go_back(wait_until='domcontentloaded') to return directly
+    to Search Index, falling back to reopening only if go_back fails."""
+    if _on_search_index(page):
+        log("On Search Index, continuing with the next deed (no reopen)")
+        return cells
+    if failed:
+        try:
+            log("Failed deed recovery: using Chrome native Back (page.go_back) to return to Search Index")
+            page.go_back(wait_until="domcontentloaded")
+            page.locator("#deed_status").wait_for(state="visible", timeout=SEARCH_INDEX_TIMEOUT_MS)
+            page.locator("#deed_no").wait_for(state="visible", timeout=SEARCH_INDEX_TIMEOUT_MS)
+            if _on_search_index(page):
+                log("On Search Index after native Back, continuing with the next deed")
+                return cells
+        except Exception as exc:
+            log(f"Native Back failed to reach Search Index ({exc!r}); falling back to reopening volume")
+        return _reopen(page, record)
+
     try:
         if page.locator("#addVolumeBtn").is_visible():
-            log("Deed form still open after a failed deed; using its Back button")
+            log("Deed form still open; using its Back button")
             back = page.locator("#backbtn:visible")
             (back.first if back.count() else page.locator("button:visible", has_text="Back").first).click()
         # Poll both outcomes so whichever page loads first is acted on at once,
@@ -158,43 +175,14 @@ def _pdf_pages(folder, meta):
 
 
 def _resolve_pages(state, sig, deed, folder, meta, values):
-    """Page No. From comes from the deed when it was read and is free. Page No. To is From plus
-    the PDF page count minus one. If the read value is missing or overlaps a used range, the
-    range is assigned consecutively after the used ranges, as before."""
+    """Assign sequential Page No. From/To strictly from PDF page count, ignoring Gemini page numbers."""
     page_count = _pdf_pages(folder, meta)
     used = state.used_page_ranges(sig, exclude=deed)
-    next_free = max((end for _, end in used), default=0) + 1
-    start = next_free
-    note = (
-        f"pages assigned {start}-{start + page_count - 1} from {page_count} PDF pages "
-        "after previously assigned ranges"
-        if used
-        else None
+    start, end, note = state.assign_sequential_pages(sig, deed, page_count)
+    log(
+        f"Pages: PDF has {page_count} page(s); ignoring Gemini page numbers; "
+        f"used ranges: {used}; assigning {start}-{end}"
     )
-
-    hint = str(values.get("page_from_hint") or "").strip()
-    if hint.isdigit() and 1 <= int(hint) <= 999:
-        hint_start = int(hint)
-        hint_end = hint_start + page_count - 1
-        overlaps = [(a, b) for a, b in used if hint_start <= b and a <= hint_end]
-        if overlaps:
-            note = (
-                f"Page No. From {hint_start} read from the deed overlaps used range(s) {overlaps}; "
-                f"assigned {start}-{start + page_count - 1} after previously assigned ranges"
-            )
-        else:
-            start = hint_start
-            note = f"Page No. From {hint_start} read from the deed; Page No. To from {page_count} PDF pages"
-    elif hint.isdigit() and int(hint) > 999:
-        note = (
-            f"Page No. From {hint} read from the deed is outside the portal's 1-999 range; "
-            f"assigned consecutively as {start}-{start + page_count - 1}"
-        )
-    elif hint:
-        note = f"Page No. From {hint!r} read from the deed is not a number; assigned consecutively"
-
-    end = start + page_count - 1
-    log(f"Pages: PDF has {page_count} pages; used ranges: {used}; read From: {hint or 'none'}; assigning {start}-{end}")
     return {**values, "page_from": str(start), "page_to": str(end)}, note
 
 
@@ -233,7 +221,9 @@ def _handle_deed(page, state, sig, out, list_status):
             nonlocal pages
             new_from, new_to = state.shift_pages(sig, deed, tried_from, tried_to, _pdf_pages(folder, meta))
             save_page_range(folder, meta, new_from, new_to)
-            shift_notes.append(f"portal rejected pages {tried_from}-{tried_to}, shifted to {new_from}-{new_to}")
+            shift_notes.append(
+                f"portal rejected pages {tried_from}-{tried_to}, picked random range {new_from}-{new_to}"
+            )
             log(f"Pages: {shift_notes[-1]}")
             pages = f"{new_from}-{new_to}"
             return str(new_from), str(new_to)
@@ -331,7 +321,7 @@ def run_volume(page, state, record, sig, counters):
                 set_context(deed=out.deed)
                 counters.deeds += 1
                 counters.note(True)
-                cells = _ensure_search_index(page, record, cells)
+                cells = _ensure_search_index(page, record, cells, failed=True)
                 continue
 
             last_status_for_deed[out.deed] = status
@@ -340,7 +330,7 @@ def run_volume(page, state, record, sig, counters):
             counters.deeds += 1
             counters.note(failed)
             if not _on_search_index(page):
-                cells = _ensure_search_index(page, record, cells)
+                cells = _ensure_search_index(page, record, cells, failed=True)
 
     deferred_deeds = state.release_deferred_extraction_failed(sig)
     if deferred_deeds:
@@ -372,13 +362,13 @@ def run_volume(page, state, record, sig, counters):
             if def_out.kind == "failed":
                 counters.deeds += 1
                 counters.note(True)
-                cells = _ensure_search_index(page, record, cells)
+                cells = _ensure_search_index(page, record, cells, failed=True)
                 continue
             failed = _handle_deed(page, state, sig, def_out, used_status)
             counters.deeds += 1
             counters.note(failed)
             if not _on_search_index(page):
-                cells = _ensure_search_index(page, record, cells)
+                cells = _ensure_search_index(page, record, cells, failed=True)
 
     if remaining_all_tried and set(LIST_ORDER) != {"P", "I"}:
         st, labels = remaining_all_tried[-1]
@@ -615,6 +605,8 @@ def run():
                 except Exception as exc:
                     log(f"Could not return to worklist immediately after specific deed: {exc!r}")
 
+            opened_volumes = 0
+            missed_volumes = []
             for record in records:
                 sig = volume_signature(
                     record["registration_office"], record["volume_year"], record["volume_no"], record["book_no"]
@@ -637,6 +629,7 @@ def run():
                     session_problem = False
                     try:
                         run_volume(page, state, record, sig, counters)
+                        opened_volumes += 1
                         break
                     except StopRun:
                         raise
@@ -647,9 +640,17 @@ def run():
                             session_problem = True
                         else:
                             attempt += 1
-                            limit = NOT_FOUND_ATTEMPTS if getattr(exc, "not_found", False) else VOLUME_ATTEMPTS
+                            is_not_found = getattr(exc, "not_found", False)
+                            limit = NOT_FOUND_ATTEMPTS if is_not_found else VOLUME_ATTEMPTS
                             log(f"Volume attempt {attempt}/{limit} failed: {exc!r}")
                             if attempt >= limit:
+                                if is_not_found:
+                                    counters.volumes = max(0, counters.volumes - 1)
+                                    missed_volumes.append(sig)
+                                    log(
+                                        f"Volume {sig} (year {record['volume_year']}) was not found on the portal; "
+                                        "continuing to next candidate in worklist."
+                                    )
                                 _give_up(page, state, sig, exc)
                                 break
                             _recover_for_retry(page, attempt)
@@ -664,5 +665,10 @@ def run():
                         if not login(page, force=True):
                             raise StopRun("Could not log in again after the session was lost.")
                 set_context(volume="", deed="")
+
+            if missed_volumes and opened_volumes == 0 and counters.deeds == 0:
+                msg = "None of the loaded worklist volumes were found on the portal; stopping."
+                log(msg)
+                raise StopRun(msg)
         finally:
             log(state.summary())

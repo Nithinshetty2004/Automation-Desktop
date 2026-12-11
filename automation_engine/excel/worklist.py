@@ -118,7 +118,7 @@ def filter_worklist_records(records, only_volumes=None, only_years=None):
 
     - Year descending, Volume ascending is always preserved.
     - Volume set + ONLY_YEAR set: match strictly on both volume and year.
-    - Volume set + ONLY_YEAR unset: select only the most recent year for each matching volume.
+    - Volume set + ONLY_YEAR unset: keep all matching records across years, sorted Year DESC then Volume ASC.
     - Volume unset + ONLY_YEAR set: filter to matching year(s), ordered by Year DESC, Volume ASC.
     """
     vols = {_norm_digits(v) for v in (only_volumes or ()) if str(v).strip()}
@@ -132,18 +132,7 @@ def filter_worklist_records(records, only_volumes=None, only_years=None):
         ]
 
     if vols and not years:
-        matching = [r for r in ordered if _norm_digits(r["volume_no"]) in vols]
-        latest_year_by_vol = {}
-        for r in matching:
-            vol_key = _norm_digits(r["volume_no"])
-            year_key = _num_key(r["volume_year"])
-            cur = latest_year_by_vol.get(vol_key)
-            if cur is None or year_key > cur:
-                latest_year_by_vol[vol_key] = year_key
-        return [
-            r for r in matching
-            if _num_key(r["volume_year"]) == latest_year_by_vol.get(_norm_digits(r["volume_no"]))
-        ]
+        return [r for r in ordered if _norm_digits(r["volume_no"]) in vols]
 
     if years:
         return [r for r in ordered if _norm_digits(r["volume_year"]) in years]

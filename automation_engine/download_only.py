@@ -12,7 +12,7 @@ from app.core.paths import home_dir
 from .browser import launch_or_attach
 from .deed import STATUS_NAME, download_next, process_volume
 from .login import login
-from .navigation import NavigationError, find_worklist_row, return_to_list
+from .navigation import NavigationError, VolumeNotFoundOnPortal, find_worklist_row, return_to_list
 from .session import SessionLost, StopRun, session_lost
 from .state import volume_signature
 from .util import log, on_dialog, set_context
@@ -90,18 +90,18 @@ def report(sig, list_name, deed, result, detail=""):
 
 
 def open_volume(page, record):
-    """Find the volume and open its Search Index page. Retries portal trouble, stops if it persists."""
+    """Find the volume and open its Search Index page. Fast-fails on portal miss so callers can try next year."""
     last = None
     for attempt in range(1, 4):
         try:
             row, cells = find_worklist_row(page, record)
             if row is None:
-                raise NavigationError("no matching row in the portal list")
+                raise VolumeNotFoundOnPortal("no matching row in the portal list")
             out = process_volume(page, row)
             if out.kind != "ready":
                 raise NavigationError(out.reason)
             return cells
-        except (StopRun, SessionLost):
+        except (StopRun, SessionLost, VolumeNotFoundOnPortal):
             raise
         except Exception as exc:
             if session_lost(page):

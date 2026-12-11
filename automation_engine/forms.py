@@ -3,6 +3,7 @@ import re
 
 from playwright.sync_api import TimeoutError as PWTimeout
 
+from .state import PORTAL_MAX_PAGE_LIMIT
 from .util import log
 
 BAD_ALERT = re.compile(
@@ -96,10 +97,10 @@ class Activity:
 
 def fill_field(page, selector, value, what, blur=True):
     loc = page.locator(selector)
-    if what == "Page No. From" and str(value).isdigit() and int(value) > 999:
-        raise RuntimeError(f"{what}: wanted {value!r}, which is outside the portal's 1-999 range")
-    if what == "Page No. To" and str(value).isdigit() and int(value) > 999:
-        raise RuntimeError(f"{what}: wanted {value!r}, which is outside the portal's 1-999 range")
+    if what == "Page No. From" and str(value).isdigit() and int(value) > PORTAL_MAX_PAGE_LIMIT:
+        raise RuntimeError(f"{what}: wanted {value!r}, which is outside the portal's 1-{PORTAL_MAX_PAGE_LIMIT} range")
+    if what == "Page No. To" and str(value).isdigit() and int(value) > PORTAL_MAX_PAGE_LIMIT:
+        raise RuntimeError(f"{what}: wanted {value!r}, which is outside the portal's 1-{PORTAL_MAX_PAGE_LIMIT} range")
     loc.fill(value)
     if norm(loc.input_value()) != norm(value):
         loc.fill("")

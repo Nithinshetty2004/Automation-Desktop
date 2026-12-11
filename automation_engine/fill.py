@@ -1,4 +1,5 @@
 import difflib
+import os
 import re
 
 from . import forms as Forms
@@ -26,7 +27,7 @@ PARTY_ROWS = "#partydetails tbody tr"
 PROPERTY_ROWS = "#propdetails tbody tr"
 PARTY_TRASH = "#partydetails tbody tr button:has(em.fa-trash)"
 PROPERTY_TRASH = "#propdetails tbody tr button:has(em.fa-trash)"
-MAX_PAGE_RETRIES = 3
+MAX_PAGE_RETRIES = max(1, int(os.getenv("MAX_PAGE_RETRIES", "3")))
 
 CONFIRM_ALERT = re.compile(r"are you sure|do you want|confirm", re.I)
 CREATED_ALERT = re.compile(r"created successfully", re.I)
@@ -137,7 +138,7 @@ def _fill_index(page, act, values, on_pages_conflict=None):
             click_save(page, act, "Index Save")
             return
         except RuntimeError as exc:
-            if "already been assigned" not in str(exc) or on_pages_conflict is None:
+            if "already been assigned" not in str(exc).lower() or on_pages_conflict is None:
                 raise
             if retry == MAX_PAGE_RETRIES:
                 raise RuntimeError(

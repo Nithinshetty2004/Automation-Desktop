@@ -399,7 +399,7 @@ class AutomationPage(QWidget):
         self.cfg_fields["deed_no"].setText(deed_no or "(unset)")
         self.cfg_fields["continue_after"].setText(vals.get("CONTINUE_AFTER_DEED") or "false")
         self.cfg_fields["only_volumes"].setText(vals.get("ONLY_VOLUMES") or "(all)")
-        self.cfg_fields["only_year"].setText(vals.get("ONLY_YEAR") or "(latest/all)")
+        self.cfg_fields["only_year"].setText(vals.get("ONLY_YEAR") or "(all, year desc)")
         self.cfg_fields["list_order"].setText(vals.get("LIST_ORDER") or "P,I")
         self.cfg_fields["max_deeds"].setText(vals.get("MAX_DEEDS") or "default")
         self.cfg_fields["max_volumes"].setText(vals.get("MAX_VOLUMES") or "0")
@@ -407,7 +407,7 @@ class AutomationPage(QWidget):
         self.cfg_fields["on_failure"].setText(vals.get("ON_VOLUME_FAILURE") or "stop")
         self.batch_env_summary.setText(
             f".env defaults -> ONLY_VOLUMES: {vals.get('ONLY_VOLUMES') or '(all)'} | "
-            f"ONLY_YEAR: {vals.get('ONLY_YEAR') or '(latest per volume)'} | "
+            f"ONLY_YEAR: {vals.get('ONLY_YEAR') or '(all, year desc)'} | "
             f"MAX_VOLUMES: {vals.get('MAX_VOLUMES') or '0 (all)'} | "
             f"MAX_DEEDS: {vals.get('MAX_DEEDS') or '0 (all)'} | "
             f"GEMINI_MODEL: {vals.get('GEMINI_MODEL') or 'default'}"

@@ -1,6 +1,7 @@
 import csv
 import json
 import os
+import random
 import re
 import time
 from collections import Counter
@@ -11,6 +12,7 @@ from .util import log
 
 MAX_DEED_ATTEMPTS = int(os.getenv("MAX_DEED_ATTEMPTS", "3"))
 RETRY_NEEDS_REVIEW = os.getenv("RETRY_NEEDS_REVIEW", "false").strip().lower() == "true"
+PORTAL_MAX_PAGE_LIMIT = 999
 
 VOLUME_STATUSES = {"in_progress", "completed", "needs_review", "paused"}
 DONE_DEED_STATUSES = {"submitted", "done", "completed", "saved"}
@@ -40,7 +42,7 @@ class State:
         )
         self.data = {"deeds": {}, "volumes": {}, "volumes_done": []}
         self.data.update(self._load())
-        for key in ("deeds", "volumes", "pages"):
+        for key in ("deeds", "volumes", "pages", "random_pages"):
             if not isinstance(self.data.get(key), dict):
                 self.data[key] = {}
         if not isinstance(self.data.get("volumes_done"), list):
@@ -165,31 +167,103 @@ class State:
         done = {s for s, v in self.data["volumes"].items() if v["status"] == "completed"}
         return done | set(self.data["volumes_done"])
 
-    def used_page_ranges(self, sig, exclude=None):
-        pages = self.data["pages"].get(sig, {})
+    @staticmethod
+    def _valid_ranges(mapping: dict, exclude=None) -> list[tuple[int, int]]:
         ranges = []
-        for deed, (a, b) in pages.items():
-            if deed == str(exclude):
+        for deed, pair in mapping.items():
+            if exclude is not None and deed == str(exclude):
                 continue
-            start, end = int(a), int(b)
-            if 1 <= start <= 999 and 1 <= end <= 999:
+            try:
+                start, end = int(pair[0]), int(pair[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if 1 <= start <= PORTAL_MAX_PAGE_LIMIT and 1 <= end <= PORTAL_MAX_PAGE_LIMIT:
                 ranges.append((start, end))
         return ranges
 
+    def used_page_ranges(self, sig, exclude=None):
+        seq_ranges = self._valid_ranges(self.data["pages"].get(sig, {}), exclude=exclude)
+        rand_ranges = self._valid_ranges(self.data["random_pages"].get(sig, {}), exclude=exclude)
+        return seq_ranges + rand_ranges
+
+    def _pick_random_range(self, sig, deed, span: int, used: list[tuple[int, int]]) -> tuple[int, int]:
+        span_int = max(1, int(span))
+        max_start = PORTAL_MAX_PAGE_LIMIT - span_int + 1
+        if max_start < 1:
+            raise ValueError(
+                f"PDF page count {span_int} exceeds portal limit 1-{PORTAL_MAX_PAGE_LIMIT}"
+            )
+        candidates = [
+            s
+            for s in range(1, max_start + 1)
+            if not any(s <= b and a <= (s + span_int - 1) for a, b in used)
+        ]
+        if not candidates:
+            rejected_starts = {
+                int(pair[0])
+                for store in (self.data.get("pages", {}).get(sig, {}), self.data.get("random_pages", {}).get(sig, {}))
+                for k, pair in store.items()
+                if ":rejected:" in str(k)
+            }
+            candidates = [s for s in range(1, max_start + 1) if s not in rejected_starts] or list(
+                range(1, max_start + 1)
+            )
+        start = random.choice(candidates)
+        end = start + span_int - 1
+        self.data["pages"].setdefault(sig, {}).pop(str(deed), None)
+        self.data["random_pages"].setdefault(sig, {})[str(deed)] = [start, end]
+        self._save()
+        return start, end
+
+    def assign_sequential_pages(self, sig, deed, span: int) -> tuple[int, int, str | None]:
+        """Assign the next sequential range [start, end] from PDF page count, with random fallback."""
+        span_int = max(1, int(span))
+        seq_used = self._valid_ranges(self.data["pages"].get(sig, {}), exclude=deed)
+        all_used = self.used_page_ranges(sig, exclude=deed)
+        start = max((end for _, end in seq_used), default=0) + 1
+        while True:
+            end = start + span_int - 1
+            overlapping_ends = [b for a, b in all_used if start <= b and a <= end]
+            if not overlapping_ends:
+                break
+            start = max(overlapping_ends) + 1
+
+        if start + span_int - 1 <= PORTAL_MAX_PAGE_LIMIT:
+            end = start + span_int - 1
+            self.data["random_pages"].setdefault(sig, {}).pop(str(deed), None)
+            self.data["pages"].setdefault(sig, {})[str(deed)] = [start, end]
+            self._save()
+            note = (
+                f"pages assigned sequentially {start}-{end} from {span_int} PDF page(s)"
+                if all_used
+                else None
+            )
+            return start, end, note
+
+        start, end = self._pick_random_range(sig, deed, span_int, all_used)
+        return (
+            start,
+            end,
+            f"sequential range exceeded portal limit {PORTAL_MAX_PAGE_LIMIT}; picked random {start}-{end}",
+        )
+
     def set_pages(self, sig, deed, start, end):
+        self.data["random_pages"].setdefault(sig, {}).pop(str(deed), None)
         self.data["pages"].setdefault(sig, {})[str(deed)] = [int(start), int(end)]
         self._save()
 
     def shift_pages(self, sig, deed, rejected_from, rejected_to, span):
-        """The portal rejected this range. Remember it as used, then return the next free range."""
+        """Portal rejected this range. Mark it used and pick a random unused range <= PORTAL_MAX_PAGE_LIMIT."""
         pages = self.data["pages"].setdefault(sig, {})
-        pages[f"{deed}:rejected:{rejected_from}-{rejected_to}"] = [int(rejected_from), int(rejected_to)]
+        random_pages = self.data["random_pages"].setdefault(sig, {})
+        was_random = str(deed) in random_pages
+        pages.pop(str(deed), None)
+        random_pages.pop(str(deed), None)
+        rej_key = f"{deed}:rejected:{rejected_from}-{rejected_to}"
+        target_store = random_pages if was_random else pages
+        target_store[rej_key] = [int(rejected_from), int(rejected_to)]
         used = self.used_page_ranges(sig, exclude=deed)
-        start = max(b for _, b in used) + 1
-        end = start + int(span) - 1
-        pages[str(deed)] = [start, end]
-        self._save()
-        return start, end
+        return self._pick_random_range(sig, deed, span, used)
 
     # ---- reporting / saving -----------------------------------------
     def summary(self):

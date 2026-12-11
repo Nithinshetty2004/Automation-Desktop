@@ -77,11 +77,11 @@ class WorklistSortingAndOnlyYearTests(unittest.TestCase):
         both = worklist.filter_worklist_records(records, only_volumes=["2"], only_years=["1989"])
         self.assertEqual([(r["volume_year"], r["volume_no"]) for r in both], [("1989", "2")])
 
-        # 2. Volume set + ONLY_YEAR unset -> only most recent year's volume for each volume
-        latest_only = worklist.filter_worklist_records(records, only_volumes=["2", "10"], only_years=[])
+        # 2. Volume set + ONLY_YEAR unset -> ALL matching years sorted Year DESC, then Volume ASC
+        all_years = worklist.filter_worklist_records(records, only_volumes=["2", "10"], only_years=[])
         self.assertEqual(
-            [(r["volume_year"], r["volume_no"]) for r in latest_only],
-            [("1990", "2"), ("1990", "10")],
+            [(r["volume_year"], r["volume_no"]) for r in all_years],
+            [("1990", "2"), ("1990", "10"), ("1989", "2"), ("1988", "10"), ("1985", "2")],
         )
 
         # 3. Volume unset + ONLY_YEAR set -> Year DESC, Volume ASC filtered to ONLY_YEAR
@@ -282,9 +282,12 @@ class BatchPipelineAndUiTests(unittest.TestCase):
                 return None
 
             def locator(self, selector, **_kw):
-                if selector == "#deed_status":
+                if selector in ("#deed_status", "#deed_no"):
                     return _Locator(visible=True)
                 return _Locator(visible=False)
+
+            def go_back(self, wait_until=None):
+                return None
 
             def wait_for_timeout(self, _ms):
                 return None
@@ -420,7 +423,10 @@ class BatchPipelineAndUiTests(unittest.TestCase):
                 return None
 
             def locator(self, selector, **_kw):
-                return _Locator(visible=(selector == "#deed_status"))
+                return _Locator(visible=(selector in ("#deed_status", "#deed_no")))
+
+            def go_back(self, wait_until=None):
+                return None
 
             def wait_for_timeout(self, _ms):
                 return None
@@ -644,6 +650,156 @@ class BatchPipelineAndUiTests(unittest.TestCase):
         finally:
             page.close()
             self.app.processEvents()
+
+    def test_batch_stage1_falls_back_to_next_year_on_portal_miss_and_stops_if_none_found(self):
+        from automation_engine.navigation import VolumeNotFoundOnPortal
+        from automation_engine.session import StopRun
+
+        out_dir = self.home / "downloads"
+        out_dir.mkdir()
+
+        class _Loc:
+            def __init__(self, visible=False):
+                self._v = visible
+
+            def click(self, timeout=None):
+                return None
+
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+            def is_visible(self):
+                return self._v
+
+            def count(self):
+                return 0
+
+            @property
+            def first(self):
+                return self
+
+        class _FakePage:
+            url = "https://portal/digitize/metaDataCreation"
+
+            def on(self, *_a):
+                return None
+
+            def locator(self, sel, **_kw):
+                return _Loc(visible=(sel in ("#deed_status", "#deed_no")))
+
+            def go_back(self, wait_until=None):
+                return None
+
+            def wait_for_timeout(self, _ms):
+                return None
+
+        fake_pw_cm = mock.MagicMock()
+        fake_pw_cm.__enter__.return_value = SimpleNamespace()
+        fake_pw_cm.__exit__.return_value = False
+
+        attempted_years = []
+
+        def fake_open_volume(_page, rec):
+            attempted_years.append(rec["volume_year"])
+            if rec["volume_year"] == "1990":
+                raise VolumeNotFoundOnPortal("no matching row in the portal list")
+            return ["2", "Purnea Sadar", rec["volume_year"], "5", "1"]
+
+        def fake_download_next(_page, cells, _tracker, _sig, status):
+            if status != "P":
+                return Outcome("empty")
+            year = cells[2]
+            folder = out_dir / f"deed_101_{year}_vol5"
+            folder.mkdir(parents=True, exist_ok=True)
+            _make_1page_pdf(folder / f"5_101_{year}.pdf")
+            (folder / "meta.json").write_text(
+                json.dumps({"volume_id": "5", "doct_no": "101", "presentation_year": year, "list_row": cells, "list_status": "P"}),
+                encoding="utf-8",
+            )
+            return Outcome("deed", deed="101", folder=folder)
+
+        def fake_run_batch(pdfs, **_kw):
+            for p in pdfs:
+                (p.parent / f"{p.stem}_extracted.json").write_text(
+                    json.dumps(
+                        {
+                            "Presentation Date": "10-01-1985",
+                            "Registration Date": "12-01-1985",
+                            "Page No. From": "",
+                            "Page No. To": "",
+                            "Parties": [["Executant", "Ram", "Shyam"], ["Claimant", "Mohan", "Sohan"]],
+                            "Properties": [["Banaili", "", "22", "45"]],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            return batch_extract.BatchExtractionSummary(submitted_pdfs=list(pdfs), succeeded_pdfs=list(pdfs))
+
+        from automation_engine.excel import thana as thana_mod
+
+        # Case 1: 1990 not on portal, ONLY_YEAR unset, MAX_VOLUMES=1 -> skips 1990 and processes 1985!
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AUTOMATION_HOME": str(self.home),
+                "RETURNED_DIR": str(self.home / "returned_data"),
+                "ONLY_VOLUMES": "5",
+                "ONLY_YEAR": "",
+                "MAX_VOLUMES": "1",
+                "LIST_ORDER": "P",
+                "AUTO_SUBMIT": "true",
+                "ON_VOLUME_FAILURE": "stop",
+            },
+        ), \
+             mock.patch.object(worklist, "WORKLIST_FILE", self.home / "worklist.xlsx"), \
+             mock.patch.object(worklist, "WORKLIST_JSON", self.home / "returned_data" / "worklist.json"), \
+             mock.patch.object(thana_mod, "THANA_FILE", self.home / "THANA_NO.xlsx"), \
+             mock.patch.object(batch_runner, "OUT_DIR", out_dir), \
+             mock.patch.object(batch_runner, "sync_playwright", return_value=fake_pw_cm), \
+             mock.patch.object(batch_runner, "launch_or_attach", return_value=(None, _FakePage())), \
+             mock.patch.object(batch_runner, "login", return_value=True), \
+             mock.patch.object(batch_runner, "dl_open_volume", side_effect=fake_open_volume), \
+             mock.patch.object(batch_runner, "return_to_list", return_value=None), \
+             mock.patch.object(batch_runner, "download_next", side_effect=fake_download_next), \
+             mock.patch.object(batch_runner, "run_batch_extraction", side_effect=fake_run_batch), \
+             mock.patch.object(batch_runner, "_open_deed_form_on_search_index", return_value=None), \
+             mock.patch.object(batch_runner, "fill_all", return_value=[]), \
+             mock.patch.object(batch_runner, "submit_deed", return_value=None), \
+             mock.patch.object(batch_runner, "_ensure_search_index_after_fill", return_value=None):
+            res = batch_runner.run_batch(target_deeds=1)
+        # Stage 1 checks 1990 (miss) -> 1985 (hit); Stage 3B opens 1985 to fill
+        self.assertEqual(attempted_years, ["1990", "1985", "1985"])
+        self.assertEqual(res["filled"], 1)
+        self.assertTrue((out_dir / "deed_101_1985_vol5").is_dir())
+
+        # Case 2: ALL candidates missing on portal -> raises StopRun after checking both 1990 and 1985
+        attempted_all_missed = []
+
+        def fake_all_missed(_page, rec):
+            attempted_all_missed.append(rec["volume_year"])
+            raise VolumeNotFoundOnPortal("no matching row in the portal list")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AUTOMATION_HOME": str(self.home),
+                "RETURNED_DIR": str(self.home / "returned_data"),
+                "ONLY_VOLUMES": "5",
+                "ONLY_YEAR": "",
+                "LIST_ORDER": "P",
+            },
+        ), \
+             mock.patch.object(worklist, "WORKLIST_FILE", self.home / "worklist.xlsx"), \
+             mock.patch.object(worklist, "WORKLIST_JSON", self.home / "returned_data" / "worklist.json"), \
+             mock.patch.object(thana_mod, "THANA_FILE", self.home / "THANA_NO.xlsx"), \
+             mock.patch.object(batch_runner, "OUT_DIR", out_dir), \
+             mock.patch.object(batch_runner, "sync_playwright", return_value=fake_pw_cm), \
+             mock.patch.object(batch_runner, "launch_or_attach", return_value=(None, _FakePage())), \
+             mock.patch.object(batch_runner, "login", return_value=True), \
+             mock.patch.object(batch_runner, "dl_open_volume", side_effect=fake_all_missed):
+            with self.assertRaisesRegex(StopRun, "None of the loaded worklist volumes were found on the portal"):
+                batch_runner.run_batch(target_deeds=1)
+        self.assertEqual(attempted_all_missed, ["1990", "1985"])
 
 
 if __name__ == "__main__":

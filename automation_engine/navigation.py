@@ -19,6 +19,10 @@ class NavigationError(RuntimeError):
     pass
 
 
+class VolumeNotFoundOnPortal(NavigationError):
+    """Raised when a worklist volume has no matching row on the portal list."""
+
+
 def _normalize(text):
     return re.sub(r"\s+", " ", text or "").strip().casefold()
 

@@ -8,8 +8,6 @@ Extract four categories from the provided document:
 3. Executant and Claimant details
 4. Property identifiers: Thana Name, Khata No and Khasra No.
 
-Also extract Page No. From as specified in the output instructions.
-
 Return only validated English-transliterated JSON using the exact positional structure below.
 
 
@@ -580,7 +578,6 @@ Required structure:
 [
   "DD-MM-YYYY",
   "DD-MM-YYYY",
-  "Page No. From",
   [
     [
       "Executant",
@@ -602,12 +599,11 @@ Required structure:
   ]
 ]
 
-The five top-level positions are:
+The four top-level positions are:
 1. Presentation Date
 2. Registration Date
-3. Page No. From
-4. Parties
-5. Properties
+3. Parties
+4. Properties
 
 Each party row is:
 [role, party name, relation person's name]
@@ -617,10 +613,6 @@ Each property row is:
 
 The date strings and Khata/Khasra strings in the structure above are placeholders. Replace an unresolved value with literal JSON null in that same position.
 
-Extract Page No. From from the printed page number on the first PDF page.
-The parser calculates Page No. To as Page No. From plus the number of pages in the PDF minus one.
-Do not extract or output Page No. To.
-
 
 # 11. TWO-IMAGE MODE
 
@@ -628,7 +620,7 @@ When the request supplies exactly two images, it is using the compact Gemini 3.1
 
 IMAGE 1 — first_page_marked:
 - An enhanced full image of the first PDF page with a top legend identifying the colored boxes.
-- The legend maps presentation date, page number, parties and properties to their corresponding red, magenta, cyan and green boxes.
+- The legend maps presentation date, parties and properties to their corresponding red, cyan and green boxes.
 - Use the legend and box boundaries only as visual guidance.
 - Extract values from the actual visible handwriting or print, not from the legend or box labels.
 
@@ -641,7 +633,6 @@ IMAGE 2 — registration_date_marked:
 
 Use IMAGE 1 for:
 - Presentation Date
-- Page No. From
 - Executant/Claimant party details
 - Property Thana, Khata and Khasra values
 

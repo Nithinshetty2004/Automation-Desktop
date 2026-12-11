@@ -33,7 +33,9 @@ from .excel import thana
 from .excel.worklist import prepare_filtered_worklist
 from .fill import SubmitUnconfirmed, fill_all, submit_deed
 from .login import login
-from .navigation import NavigationError, find_worklist_row, return_to_list
+from .navigation import (
+    LIST_URL_PART, NavigationError, VolumeNotFoundOnPortal, find_worklist_row, return_to_list,
+)
 from .returned import load_extracted, save_page_range
 from .session import SessionLost, StopRun, session_lost
 from .state import State, volume_signature
@@ -63,40 +65,14 @@ def _pdf_pages(folder: Path, meta: dict) -> int:
 
 
 def _resolve_pages(state: State, sig: str, deed: str, folder: Path, meta: dict, values: dict):
+    """Assign sequential Page No. From/To strictly from PDF page count, ignoring Gemini page numbers."""
     page_count = _pdf_pages(folder, meta)
     used = state.used_page_ranges(sig, exclude=deed)
-    next_free = max((end for _, end in used), default=0) + 1
-    start = next_free
-    note = (
-        f"pages assigned {start}-{start + page_count - 1} from {page_count} PDF pages "
-        "after previously assigned ranges"
-        if used
-        else None
+    start, end, note = state.assign_sequential_pages(sig, deed, page_count)
+    log(
+        f"Pages: PDF has {page_count} page(s); ignoring Gemini page numbers; "
+        f"used ranges: {used}; assigning {start}-{end}"
     )
-
-    hint = str(values.get("page_from_hint") or "").strip()
-    if hint.isdigit() and 1 <= int(hint) <= 999:
-        hint_start = int(hint)
-        hint_end = hint_start + page_count - 1
-        overlaps = [(a, b) for a, b in used if hint_start <= b and a <= hint_end]
-        if overlaps:
-            note = (
-                f"Page No. From {hint_start} read from the deed overlaps used range(s) {overlaps}; "
-                f"assigned {start}-{start + page_count - 1} after previously assigned ranges"
-            )
-        else:
-            start = hint_start
-            note = f"Page No. From {hint_start} read from the deed; Page No. To from {page_count} PDF pages"
-    elif hint.isdigit() and int(hint) > 999:
-        note = (
-            f"Page No. From {hint} read from the deed is outside the portal's 1-999 range; "
-            f"assigned consecutively as {start}-{start + page_count - 1}"
-        )
-    elif hint:
-        note = f"Page No. From {hint!r} read from the deed is not a number; assigned consecutively"
-
-    end = start + page_count - 1
-    log(f"Pages: PDF has {page_count} pages; used ranges: {used}; read From: {hint or 'none'}; assigning {start}-{end}")
     return {**values, "page_from": str(start), "page_to": str(end)}, note
 
 
@@ -186,6 +162,25 @@ def _find_pdf_in_folder(folder: Path) -> Path | None:
     return pdfs[0] if pdfs else None
 
 
+def _go_back_to_search_index(page, record: dict, cells=None, search_index_timeout_ms: int = 25_000):
+    """Return to Search Index using Chrome's native Back (`page.go_back`), falling back to reopening volume."""
+    try:
+        log("Returning to Search Index via Chrome native Back (page.go_back)")
+        page.go_back(wait_until="domcontentloaded")
+        page.locator("#deed_status").wait_for(state="visible", timeout=search_index_timeout_ms)
+        page.locator("#deed_no").wait_for(state="visible", timeout=search_index_timeout_ms)
+        page.locator("#addVolumeBtn").wait_for(state="hidden", timeout=10_000)
+        return cells
+    except Exception as exc:
+        log(f"Native Back did not land on Search Index ({exc!r}); falling back to reopening volume")
+        return_to_list(page)
+        return dl_open_volume(page, record)
+
+
+def _is_not_found_error(exc: Exception) -> bool:
+    return isinstance(exc, VolumeNotFoundOnPortal) or "no matching row in the portal list" in str(exc).lower()
+
+
 def _stage1_download_volume(
     page,
     tracker: _BatchDownloadTracker,
@@ -201,7 +196,7 @@ def _stage1_download_volume(
         while True:
             control.check_stop()
             if target_deeds and len(downloaded_items) >= target_deeds:
-                log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached.")
+                log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
                 return
             set_context(deed="")
             out = download_next(page, cells, tracker, sig, status)
@@ -224,9 +219,8 @@ def _stage1_download_volume(
                     continue
                 set_context(deed=out.deed)
                 dl_report(sig, STATUS_NAME[status], out.deed, "download_failed", str(out.reason)[:200])
-                log(f"Stage 1 Deed {out.deed}: download failed ({out.reason}); continuing")
-                return_to_list(page)
-                cells = dl_open_volume(page, record)
+                log(f"Stage 1 Deed {out.deed}: download failed ({out.reason}); returning via native Back")
+                cells = _go_back_to_search_index(page, record, cells)
                 continue
 
             set_context(deed=out.deed)
@@ -251,7 +245,11 @@ def _stage1_download_volume(
                     f"Stage 1 [{len(downloaded_items)}]: "
                     f"{'reused existing' if getattr(out, 'reused_pdf', False) else 'downloaded'} PDF for deed {out.deed} -> {pdf_path.name}"
                 )
-            cells = dl_ensure_search_index(page, record, cells)
+            if target_deeds and len(downloaded_items) >= target_deeds:
+                log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
+                return
+            if not getattr(out, "reused_pdf", False):
+                cells = _go_back_to_search_index(page, record, cells)
 
 
 def _open_deed_form_on_search_index(page, item: BatchDeedItem) -> None:
@@ -285,7 +283,23 @@ def _open_deed_form_on_search_index(page, item: BatchDeedItem) -> None:
     _fetch_with_retry(page)
 
 
-def _ensure_search_index_after_fill(page, record: dict, search_index_timeout_ms: int) -> None:
+def _ensure_search_index_after_fill(
+    page,
+    record: dict,
+    search_index_timeout_ms: int,
+    *,
+    failed: bool = False,
+) -> None:
+    try:
+        if page.locator("#deed_status").is_visible() and not page.locator("#addVolumeBtn").is_visible():
+            return
+    except Exception:
+        pass
+
+    if failed:
+        _go_back_to_search_index(page, record, search_index_timeout_ms=search_index_timeout_ms)
+        return
+
     try:
         if page.locator("#addVolumeBtn").is_visible():
             back = page.locator("#backbtn:visible")
@@ -386,7 +400,9 @@ def _fill_batch_items(
                 save_page_range(_item.folder, _meta, new_from, new_to)
                 _item.values["page_from"] = str(new_from)
                 _item.values["page_to"] = str(new_to)
-                shift_notes.append(f"portal rejected pages {tried_from}-{tried_to}, shifted to {new_from}-{new_to}")
+                shift_notes.append(
+                    f"portal rejected pages {tried_from}-{tried_to}, picked random range {new_from}-{new_to}"
+                )
                 log(f"Pages: {shift_notes[-1]}")
                 pages = f"{new_from}-{new_to}"
                 return str(new_from), str(new_to)
@@ -442,7 +458,12 @@ def _fill_batch_items(
                 f"Deed summary: deed={item.deed} list={STATUS_NAME[item.list_status]} pages={pages} "
                 f"review_notes={notes or 'none'} outcome={outcome} seconds={time.time() - started:.1f}"
             )
-            _ensure_search_index_after_fill(page, item.record, search_index_timeout_ms)
+            _ensure_search_index_after_fill(
+                page,
+                item.record,
+                search_index_timeout_ms,
+                failed=(failed or outcome.startswith("needs_review")),
+            )
 
         failures_in_row = failures_in_row + 1 if failed else 0
         if failures_in_row >= max_failures:
@@ -513,7 +534,7 @@ def run_batch(
     log(
         f"Batch settings: target_deeds={resolved_target or 'all'} max_volumes={max_volumes or 'all'} "
         f"list_order={','.join(list_order)} only_volumes={os.getenv('ONLY_VOLUMES', '') or 'all'} "
-        f"only_year={os.getenv('ONLY_YEAR', '') or 'latest'} "
+        f"only_year={os.getenv('ONLY_YEAR', '') or 'all (year desc)'} "
         f"auto_submit={auto_submit} allow_review_submit={allow_review_submit}"
     )
 
@@ -528,6 +549,8 @@ def run_batch(
         # ==================================================================
         control.set_phase("running", mode="Batch Stage 1: Downloading PDFs")
         log("=== Stage 1/3: Downloading deed PDFs (extraction disabled) ===")
+        opened_volumes = 0
+        missed_volumes: list[str] = []
         for record in records:
             sig = volume_signature(
                 record["registration_office"],
@@ -543,9 +566,10 @@ def run_batch(
             if max_volumes and volumes_visited >= max_volumes:
                 log("Stage 1: MAX_VOLUMES limit reached.")
                 break
-            volumes_visited += 1
             set_context(volume=sig, deed="")
             log(f"Stage 1 volume: {sig}")
+            if opened_volumes > 0 and LIST_URL_PART not in str(getattr(page, "url", "")):
+                return_to_list(page)
             while True:
                 try:
                     _stage1_download_volume(
@@ -557,6 +581,8 @@ def run_batch(
                         resolved_target,
                         downloaded_items,
                     )
+                    opened_volumes += 1
+                    volumes_visited += 1
                     break
                 except SessionLost:
                     relogins += 1
@@ -568,12 +594,24 @@ def run_batch(
                 except Exception as exc:
                     if session_lost(page):
                         continue
+                    if _is_not_found_error(exc):
+                        missed_volumes.append(sig)
+                        log(
+                            f"Stage 1: volume {sig} (year {record['volume_year']}) was not found on the portal; "
+                            "continuing to next matching year/record."
+                        )
+                        break
                     log(f"Stage 1 volume {sig} failed: {exc!r}")
                     if on_volume_failure == "stop":
                         raise StopRun(f"Stage 1 volume {sig} failed: {exc}") from exc
+                    volumes_visited += 1
                     break
 
         set_context(volume="", deed="")
+        if missed_volumes and opened_volumes == 0:
+            msg = "None of the loaded worklist volumes were found on the portal; stopping."
+            log(msg)
+            raise StopRun(msg)
         if not downloaded_items:
             log("Stage 1 finished: no PDFs were downloaded; Batch execution complete.")
             return {"downloaded": 0, "extracted": 0, "filled": 0, "failed": 0}
