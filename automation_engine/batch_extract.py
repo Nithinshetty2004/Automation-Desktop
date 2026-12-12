@@ -74,6 +74,18 @@ def _emit(msg: str) -> None:
     log(msg)
 
 
+def has_valid_extracted_json(pdf_path: Path) -> bool:
+    """Return True only when `<stem>_extracted.json` exists, is non-empty, and parses as JSON dict/list."""
+    json_path = Path(pdf_path).parent / f"{Path(pdf_path).stem}_extracted.json"
+    try:
+        if not json_path.is_file() or json_path.stat().st_size <= 0:
+            return False
+        parsed = json.loads(json_path.read_text(encoding="utf-8"))
+        return isinstance(parsed, (dict, list))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def list_pdfs(input_path: str | Path, limit: int | None = None) -> list[Path]:
     input_path = Path(input_path).resolve()
 
@@ -98,7 +110,7 @@ def list_pdfs(input_path: str | Path, limit: int | None = None) -> list[Path]:
 
     unprocessed = [
         path for path in candidates
-        if not (path.parent / f"{path.stem}_extracted.json").exists()
+        if not has_valid_extracted_json(path)
     ]
     if limit is not None and limit > 0:
         return unprocessed[:limit]

@@ -137,7 +137,14 @@ def _fill_index(page, act, values, on_pages_conflict=None):
         fill_field(page, "#end_page", values["page_to"], "Page No. To")
         act.check("Index fields")
         try:
-            click_save(page, act, "Index Save", url_part="meta-data/v1/request/save")
+            click_save(
+                page,
+                act,
+                "Index Save",
+                url_part="meta-data/v1/request/save",
+                pane_sel="#nav-home",
+                expect_saved_alert=True,
+            )
             return
         except RuntimeError as exc:
             if "already been assigned" not in str(exc).lower() or on_pages_conflict is None:
@@ -164,22 +171,24 @@ def _fill_party(page, act, values):
             page, "#party_type", party["party_type"], "Party Type",
             aliases={"executant": "Executant", "claimant": "Claimant"},
         )
+        party_type_shown = _selected_text(page, "#party_type")
+        if not party_type_shown:
+            raise RuntimeError(f"Party {number}: Party Type shows empty after selecting {party['party_type']!r}")
         fill_field(page, "#party_name", party["name"], "Party Name")
         fill_field(page, "#party_relation_name", party["relation_name"], "Relation Name")
         act.check(f"Party {number} fields")
-        click_and_confirm_write(
-            page,
-            act,
-            lambda: page.locator("#createbtn").click(),
-            f"Add Party {number}",
-            timeout_ms=10_000,
-        )
-        act.check(f"Add Party {number}")
-        wait_row(page, PARTY_ROWS, [party["name"]])
+
+        prev_count = _row_count(page, PARTY_ROWS)
+        page.locator("#createbtn").click()
+        wait_row(page, PARTY_ROWS, [party["name"]], expected_count=prev_count + 1, timeout_ms=10_000)
+        act.check(f"Add Party {number}", expect_saved=False)
         count = _row_count(page, PARTY_ROWS)
-        if count != number:
+        if count != number or count <= prev_count:
             raise RuntimeError(f"After adding party {number} the table has {count} row(s)")
-        log(f"Party {number}/{len(values['parties'])} verified: {party['party_type']} {party['name']}")
+        log(f"Party {number}/{len(values['parties'])} verified in DOM: {party_type_shown} {party['name']}")
+
+    log("Saving Party tab (waiting for HTTP 200 OK)...")
+    click_save(page, act, "Party Save", pane_sel="#nav-profile", expect_saved_alert=False)
 
 
 def _village_name_sim(option_text, village):
@@ -233,8 +242,8 @@ def _try_village(page, thana_no, villages, what="Property Village/Thana", listv2
                         _trigger_village_search()
                     resp = resp_info.value
                     status = getattr(resp, "status", 200)
-                    if isinstance(status, int) and status >= 400:
-                        raise RuntimeError(f"{what}: village/listv2 returned HTTP {status}")
+                    if isinstance(status, int) and status != 200:
+                        raise RuntimeError(f"{what}: village/listv2 returned HTTP {status} (expected 200)")
                     log(f"{what}: village/listv2 -> HTTP {status if isinstance(status, int) else 200}")
                 except PWTimeout:
                     pass
@@ -298,19 +307,24 @@ def _pick_circle_and_village(page, prop, act=None):
             what="Property Circle",
             require_id=False,
         )
-        circle_shown = page.locator("#prop_circle").input_value()
+        circle_shown = _nonempty_str(page.locator("#prop_circle").input_value())
+        has_circle_hidden = bool(page.locator("#prop_circle_id").count())
         circle_id = (
-            page.locator("#prop_circle_id").evaluate("e => e.value")
-            if page.locator("#prop_circle_id").count()
+            _nonempty_str(page.locator("#prop_circle_id").evaluate("e => e.value"))
+            if has_circle_hidden
             else ""
         )
+        if not circle_shown:
+            raise RuntimeError(f"Property Circle: #prop_circle shows empty after selecting {cand['circle']!r}")
+        if has_circle_hidden and not circle_id:
+            raise RuntimeError(f"Property Circle: hidden #prop_circle_id is empty for {circle_shown!r}")
         log(f"Property Circle verified: text={circle_shown!r}, hidden_id={circle_id!r}")
         listv2_seen = False
         if act is not None:
             for _m, url, status in act.writes[writes_before:]:
                 if "user/v2/village/listv2" in str(url):
-                    if isinstance(status, int) and status >= 400:
-                        raise RuntimeError(f"Property Circle: village/listv2 failed with HTTP {status}")
+                    if isinstance(status, int) and status != 200:
+                        raise RuntimeError(f"Property Circle: village/listv2 failed with HTTP {status} (expected 200)")
                     listv2_seen = True
         villages = list(dict.fromkeys([
             *cand["villages"],
@@ -440,26 +454,26 @@ def _fill_property(page, act, values):
         khasra_entered = _fill_khasra_field(page, khasra_no)
         act.check(f"Property {row_number} fields")
 
-        click_and_confirm_write(
+        prev_count = _row_count(page, PROPERTY_ROWS)
+        page.locator("#createpropbtn").click()
+        wait_row(
             page,
-            act,
-            lambda: page.locator("#createpropbtn").click(),
-            f"Add Property {row_number}",
+            PROPERTY_ROWS,
+            [khata_entered, khasra_entered],
+            expected_count=prev_count + 1,
             timeout_ms=10_000,
         )
-        act.check(f"Add Property {row_number}")
-        wait_row(page, PROPERTY_ROWS, [khata_entered, khasra_entered])
+        act.check(f"Add Property {row_number}", expect_saved=False)
         count = _row_count(page, PROPERTY_ROWS)
-        if count != row_number:
+        if count != row_number or count <= prev_count:
             raise RuntimeError(f"After adding property {row_number} the table has {count} row(s)")
         log(
-            f"Property {row_number}/{total_rows} verified: "
+            f"Property {row_number}/{total_rows} verified in DOM: "
             f"Khata {khata_entered}, Khasra {khasra_entered}"
         )
 
-    if page.locator("#nav-property button:visible", has_text="Save").count() > 0:
-        log("Separate Save button found in the Property tab. Saving...")
-        click_save(page, act, "Property Save")
+    log("Saving Property tab (waiting for HTTP 200 OK)...")
+    click_save(page, act, "Property Save", pane_sel="#nav-property", expect_saved_alert=False)
 
 
 def fill_all(page, values, clear_existing=False, on_pages_conflict=None):
@@ -522,8 +536,11 @@ def submit_deed(page):
         waited = 0
         while waited < 15_000:
             created = any(CREATED_ALERT.search(m) for m in act.dialogs)
-            wrote = any(m in ("POST", "PUT") and isinstance(s, int) and s < 400 for m, _, s in act.writes)
-            errors = [w for w in act.writes if isinstance(w[2], int) and w[2] >= 400]
+            wrote = any(
+                m in ("POST", "PUT") and "meta-data/v1/request/create" in str(u) and s == 200
+                for m, u, s in act.writes
+            )
+            errors = [w for w in act.writes if isinstance(w[2], int) and w[2] != 200]
             bad = [
                 m for m in act.dialogs
                 if Forms.BAD_ALERT.search(m) and not CONFIRM_ALERT.search(m) and not CREATED_ALERT.search(m)
@@ -538,13 +555,16 @@ def submit_deed(page):
         for msg in act.dialogs:
             log(f"Submit: portal alert: {msg}")
 
-        errors = [w for w in act.writes if isinstance(w[2], int) and w[2] >= 400]
+        errors = [w for w in act.writes if isinstance(w[2], int) and w[2] != 200]
         bad = [
             m for m in act.dialogs
             if Forms.BAD_ALERT.search(m) and not CONFIRM_ALERT.search(m) and not CREATED_ALERT.search(m)
         ]
         created = any(CREATED_ALERT.search(m) for m in act.dialogs)
-        wrote = any(m in ("POST", "PUT") and isinstance(s, int) and s < 400 for m, _, s in act.writes)
+        wrote = any(
+            m in ("POST", "PUT") and "meta-data/v1/request/create" in str(u) and s == 200
+            for m, u, s in act.writes
+        )
         if errors or bad:
             raise SubmitUnconfirmed(f"Submit failed. Server errors: {errors}. Alerts: {bad}")
         if not (created and wrote):

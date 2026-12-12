@@ -397,24 +397,36 @@ def _meta_matches_signature(meta: dict, sig: str) -> bool:
     if isinstance(row, list) and len(row) >= 5:
         return volume_signature(row[1], row[2], row[3], row[4]) == sig
     sig_parts = sig.split("|")
-    if len(sig_parts) == 4:
-        vol_id = str(meta.get("volume_id") or "").strip()
-        if vol_id and vol_id == sig_parts[2].strip():
-            return True
-    return False
+    sig_year = sig_parts[1].strip() if len(sig_parts) >= 2 else ""
+    meta_year = str(meta.get("presentation_year") or "").strip()
+    if sig_year and meta_year:
+        return meta_year == sig_year
+    return not sig_year
 
 
 _DEED_FOLDER_RE = re.compile(r"^deed_(.+)_(\d+)_vol([^/\\]+)$")
 
 
-def find_existing_deed(out_dir: Path, sig: str, deed_no: str) -> tuple[Path, Path] | None:
-    """Return (folder, pdf_path) when a valid PDF for `(sig, deed_no)` already exists locally."""
+def find_existing_deed(
+    out_dir: Path,
+    sig: str,
+    deed_no: str,
+    *,
+    volume_year: str | None = None,
+    volume_id: str | None = None,
+) -> tuple[Path, Path] | None:
+    """Return (folder, pdf_path) when a valid PDF for `(sig, deed_no)` already exists locally.
+
+    Matches `deed_<no>_<year>_vol<vol_id>/<vol_id>_<no>_<year>.pdf` using deed number and
+    volume year even when the portal's internal `vol_id` is not yet known or differs from
+    `volume_no`. If `meta.json` records a `list_row`, it must still match `sig`.
+    """
     out_dir = Path(out_dir)
     if not out_dir.is_dir():
         return None
     sig_parts = sig.split("|") if sig else []
-    sig_year = sig_parts[1].strip() if len(sig_parts) >= 2 else ""
-    sig_vol = sig_parts[2].strip() if len(sig_parts) >= 3 else ""
+    target_year = (volume_year or (sig_parts[1] if len(sig_parts) >= 2 else "") or "").strip()
+    target_vol_id = str(volume_id).strip() if volume_id is not None and str(volume_id).strip() else ""
 
     for folder in sorted(out_dir.glob("deed_*")):
         if not folder.is_dir():
@@ -424,17 +436,20 @@ def find_existing_deed(out_dir: Path, sig: str, deed_no: str) -> tuple[Path, Pat
             try:
                 meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
+                meta = None
+            if isinstance(meta, dict):
+                if not _same_deed_no(meta.get("doct_no"), deed_no):
+                    continue
+                if target_year and str(meta.get("presentation_year") or "").strip() != target_year:
+                    continue
+                if target_vol_id and str(meta.get("volume_id") or "").strip() != target_vol_id:
+                    continue
+                if not _meta_matches_signature(meta, sig):
+                    continue
+                pdf_path = _folder_pdf_path(folder, meta)
+                if pdf_path is not None:
+                    return folder, pdf_path
                 continue
-            if not isinstance(meta, dict):
-                continue
-            if not _same_deed_no(meta.get("doct_no"), deed_no):
-                continue
-            if not _meta_matches_signature(meta, sig):
-                continue
-            pdf_path = _folder_pdf_path(folder, meta)
-            if pdf_path is not None:
-                return folder, pdf_path
-            continue
 
         m = _DEED_FOLDER_RE.match(folder.name)
         if not m:
@@ -442,11 +457,16 @@ def find_existing_deed(out_dir: Path, sig: str, deed_no: str) -> tuple[Path, Pat
         f_deed, f_year, f_vol = m.group(1), m.group(2), m.group(3)
         if not _same_deed_no(f_deed, deed_no):
             continue
-        if sig and (f_year != sig_year or f_vol != sig_vol):
+        if target_year and f_year != target_year:
+            continue
+        if target_vol_id and f_vol != target_vol_id:
             continue
         expected = folder / f"{f_vol}_{f_deed}_{f_year}.pdf"
         if _is_valid_pdf(expected):
             return folder, expected
+        fallback = _folder_pdf_path(folder)
+        if fallback is not None:
+            return folder, fallback
     return None
 
 
@@ -525,6 +545,44 @@ def _is_extraction_failed_state(state, sig: str, deed_label: str) -> bool:
     return False
 
 
+def download_deed_item(page, row_cells, state, sig, status, deed_label: str, *, check_existing: bool = True) -> Outcome:
+    """Download a single already-identified `deed_label` from the loaded Search Index list."""
+    log(f"Next deed: {deed_label} ({STATUS_NAME[status]})")
+    state.mark(sig, deed_label, "in_progress")
+
+    if check_existing:
+        existing = find_existing_deed(OUT_DIR, sig, deed_label)
+        if existing is not None:
+            existing_folder, existing_pdf = existing
+            _sync_reused_meta(existing_folder, row_cells, status, deed_no=deed_label, pdf_path=existing_pdf)
+            log(f"Deed {deed_label}: PDF already present locally ({existing_pdf}); skipping PDF download")
+            return Outcome("deed", deed=deed_label, folder=existing_folder, reused_pdf=True)
+
+    try:
+        page.locator("#deed_no").click(timeout=ITEM_TIMEOUT_MS)
+        item = page.locator(
+            "#deed_suggestions li.list-group-item:visible",
+            has_text=re.compile(rf"^\s*{re.escape(deed_label)}\s*$"),
+        )
+        item.wait_for(state="visible", timeout=ITEM_TIMEOUT_MS)
+        folder = _download_selected(page, item, row_cells, status)
+        return Outcome("deed", deed=deed_label, folder=folder, reused_pdf=False)
+    except SessionLost:
+        raise
+    except PWTimeout as exc:
+        if session_lost(page):
+            raise SessionLost() from None
+        log(f"Download failed for deed {deed_label}: {exc!r}")
+        state.mark(sig, deed_label, "download_failed", repr(exc)[:300])
+        return Outcome("failed", deed=deed_label, reason=repr(exc)[:300])
+    except Exception as exc:
+        if session_lost(page):
+            raise SessionLost() from None
+        log(f"Download failed for deed {deed_label}: {exc!r}")
+        state.mark(sig, deed_label, "download_failed", repr(exc)[:300])
+        return Outcome("failed", deed=deed_label, reason=repr(exc)[:300])
+
+
 def download_next(page, row_cells, state, sig, status, target_deed=None):
     """Load the list for `status`, pick the lowest deed not tried yet (or `target_deed`) and save its PDF.
 
@@ -582,36 +640,4 @@ def download_next(page, row_cells, state, sig, status, target_deed=None):
                 )
             deed_label = (normal + deferred)[0]
 
-    log(f"Next deed: {deed_label} ({STATUS_NAME[status]})")
-    state.mark(sig, deed_label, "in_progress")
-
-    existing = find_existing_deed(OUT_DIR, sig, deed_label)
-    if existing is not None:
-        existing_folder, existing_pdf = existing
-        _sync_reused_meta(existing_folder, row_cells, status, deed_no=deed_label, pdf_path=existing_pdf)
-        log(f"Deed {deed_label}: PDF already present locally ({existing_pdf}); skipping PDF download")
-        return Outcome("deed", deed=deed_label, folder=existing_folder, reused_pdf=True)
-
-    try:
-        page.locator("#deed_no").click(timeout=ITEM_TIMEOUT_MS)
-        item = page.locator(
-            "#deed_suggestions li.list-group-item:visible",
-            has_text=re.compile(rf"^\s*{re.escape(deed_label)}\s*$"),
-        )
-        item.wait_for(state="visible", timeout=ITEM_TIMEOUT_MS)
-        folder = _download_selected(page, item, row_cells, status)
-        return Outcome("deed", deed=deed_label, folder=folder, reused_pdf=False)
-    except SessionLost:
-        raise
-    except PWTimeout as exc:
-        if session_lost(page):
-            raise SessionLost() from None
-        log(f"Download failed for deed {deed_label}: {exc!r}")
-        state.mark(sig, deed_label, "download_failed", repr(exc)[:300])
-        return Outcome("failed", deed=deed_label, reason=repr(exc)[:300])
-    except Exception as exc:
-        if session_lost(page):
-            raise SessionLost() from None
-        log(f"Download failed for deed {deed_label}: {exc!r}")
-        state.mark(sig, deed_label, "download_failed", repr(exc)[:300])
-        return Outcome("failed", deed=deed_label, reason=repr(exc)[:300])
+    return download_deed_item(page, row_cells, state, sig, status, deed_label, check_existing=True)

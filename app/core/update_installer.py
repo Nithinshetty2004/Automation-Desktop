@@ -1,17 +1,19 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import re
 import shutil
+import struct
 import subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
-import re
 from typing import Callable
 
 from .controller import RunState
-from .update_verifier import is_valid_pe_executable
+from .update_verifier import check_authenticode_signature, is_valid_pe_executable
 from .version_service import compare_versions, parse_semver
 
 
@@ -113,6 +115,148 @@ def preserve_previous_installer(updates_dir: Path, installer_path: Path) -> Path
     except OSError:
         pass
     return backup_path
+
+
+def _version_from_ms_ls(ms: int, ls: int) -> str | None:
+    major = (ms >> 16) & 0xFFFF
+    minor = ms & 0xFFFF
+    patch = (ls >> 16) & 0xFFFF
+    if (major, minor, patch) == (0, 0, 0):
+        return None
+    if major > 999 or minor > 999 or patch > 9999:
+        return None
+    return f"{major}.{minor}.{patch}"
+
+
+def extract_installer_version(path: Path) -> str | None:
+    """Detect SemVer X.Y.Z from PE VS_FIXEDFILEINFO metadata or filename fallback."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+
+    # 1. Native Windows Version API
+    if os.name == "nt":
+        try:
+            ver_dll = ctypes.windll.version
+            handle = ctypes.c_uint32(0)
+            size = ver_dll.GetFileVersionInfoSizeW(str(p), ctypes.byref(handle))
+            if size:
+                buf = ctypes.create_string_buffer(size)
+                if ver_dll.GetFileVersionInfoW(str(p), 0, size, buf):
+                    ptr = ctypes.c_void_p()
+                    length = ctypes.c_uint32(0)
+                    if ver_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)) and length.value >= 52:
+                        raw = ctypes.string_at(ptr.value, 52)
+                        sig, _struc, file_ms, file_ls, prod_ms, prod_ls = struct.unpack_from("<6I", raw, 0)
+                        if sig == 0xFEEF04BD:
+                            ver = _version_from_ms_ls(prod_ms, prod_ls) or _version_from_ms_ls(file_ms, file_ls)
+                            if ver:
+                                return str(parse_semver(ver))
+        except Exception:
+            pass
+
+    # 2. Pure-Python VS_FIXEDFILEINFO scan fallback (useful across environments / synthetic PE files)
+    try:
+        marker = b"\xbd\x04\xef\xfe\x00\x00\x01\x00"
+        overlap = b""
+        chunk_size = 4 * 1024 * 1024
+        with p.open("rb") as fh:
+            while True:
+                chunk = fh.read(chunk_size)
+                if not chunk:
+                    break
+                buf = overlap + chunk
+                start = 0
+                while True:
+                    idx = buf.find(marker, start)
+                    if idx < 0:
+                        break
+                    if idx + 24 <= len(buf):
+                        file_ms, file_ls, prod_ms, prod_ls = struct.unpack_from("<4I", buf, idx + 8)
+                        ver = _version_from_ms_ls(prod_ms, prod_ls) or _version_from_ms_ls(file_ms, file_ls)
+                        if ver:
+                            try:
+                                return str(parse_semver(ver))
+                            except ValueError:
+                                pass
+                    start = idx + 4
+                overlap = buf[-32:] if len(buf) > 32 else buf
+    except OSError:
+        pass
+
+    # 3. Versioned filename fallback (e.g. Automation-Setup-1.0.2.exe)
+    m = _INSTALLER_VER_RE.match(p.name)
+    if m:
+        try:
+            return str(parse_semver(m.group(1)))
+        except ValueError:
+            pass
+    return None
+
+
+def import_rollback_installer(
+    source_path: Path,
+    updates_dir: Path,
+    installed_version: str,
+    version_override: str = "",
+    data_dir: Path | None = None,
+    expected_publisher: str = "",
+    require_signature: bool = False,
+    signature_checker: Callable[[Path, str], tuple[bool, str, str]] | None = None,
+) -> tuple[str, Path]:
+    """Validate and cache a user-supplied older installer (.exe) into updates_dir/previous/."""
+    src = Path(source_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Installer file not found: {src}")
+    if src.suffix.lower() != ".exe":
+        raise ValueError("Please select a Windows .exe installer file.")
+    if not is_valid_pe_executable(src):
+        raise ValueError("Selected file is not a valid Windows executable (.exe).")
+
+    if require_signature or expected_publisher.strip():
+        checker = signature_checker or check_authenticode_signature
+        sig_ok, _pub, sig_msg = checker(src, expected_publisher.strip())
+        if not sig_ok:
+            raise ValueError(f"Installer digital signature check failed: {sig_msg}")
+
+    override = (version_override or "").strip()
+    if override:
+        ver = str(parse_semver(override))
+    else:
+        detected = extract_installer_version(src)
+        if not detected:
+            raise ValueError(
+                "Could not detect installer version automatically from file properties or filename."
+            )
+        ver = detected
+
+    if compare_versions(ver, installed_version) >= 0:
+        raise ValueError(
+            f"Imported installer version v{ver} must be older than installed v{installed_version}."
+        )
+
+    dest_root = (Path(updates_dir) / "previous").resolve()
+    if data_dir is not None:
+        resolved_data = Path(data_dir).resolve()
+        allowed_updates_root = (resolved_data / "updates").resolve()
+        in_data = dest_root == resolved_data or dest_root.is_relative_to(resolved_data)
+        in_allowed_updates = dest_root == allowed_updates_root or dest_root.is_relative_to(allowed_updates_root)
+        if in_data and not in_allowed_updates:
+            raise ValueError("Rollback staging directory must not point into user data files.")
+
+    dest_root.mkdir(parents=True, exist_ok=True)
+    dest = dest_root / f"Automation-Setup-{ver}.exe"
+    if src.resolve() == dest.resolve():
+        return ver, dest
+
+    part = dest_root / f"Automation-Setup-{ver}.exe.part"
+    try:
+        shutil.copy2(src, part)
+        os.replace(part, dest)
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+    return ver, dest
 
 
 def list_local_rollback_installers(updates_dir: Path, installed_version: str) -> list[tuple[str, Path]]:

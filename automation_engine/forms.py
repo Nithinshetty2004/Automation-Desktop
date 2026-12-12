@@ -223,7 +223,7 @@ def choose_option(page, select_sel, value, what, aliases=None, strict=False, set
     raise RuntimeError(f"{what}: the select shows {shown!r} after selecting {value!r}; the portal keeps resetting it")
 
 
-def fill_property_input(page, input_sel, list_sel, hidden_sel, value, what):
+def fill_property_input(page, input_sel, list_sel, hidden_sel, value, what, timeout_ms=3000):
     clean_val = re.sub(r"\s*\(\d+\)", "", str(value or "")).strip()
     inp = page.locator(input_sel)
     inp.scroll_into_view_if_needed()
@@ -235,7 +235,7 @@ def fill_property_input(page, input_sel, list_sel, hidden_sel, value, what):
     inp.dispatch_event("keyup")
 
     items = page.locator(f"{list_sel} li")
-    _wait_short_condition(page, lambda: _suggestions_ready(items), timeout_ms=1500, step_ms=40)
+    _wait_short_condition(page, lambda: _suggestions_ready(items), timeout_ms=timeout_ms, step_ms=40)
     if _suggestions_ready(items):
         page.locator(list_sel).evaluate("e => e.style.display = 'block'")
         texts = [t.strip() for t in items.all_inner_texts()]
@@ -367,18 +367,29 @@ def has_rows(page, row_sel):
     )
 
 
-def wait_row(page, row_sel, parts, timeout_ms=10_000):
+def wait_row(page, row_sel, parts, expected_count=None, timeout_ms=10_000):
     page.wait_for_function(
-        "([sel, parts]) => [...document.querySelectorAll(sel)].some(r => {"
-        " const t = r.innerText.toLowerCase();"
-        " return !t.includes('no records found') && parts.every(p => t.includes(p.toLowerCase())); })",
-        arg=[row_sel, parts],
+        """([sel, parts, minCount]) => {
+            const rows = [...document.querySelectorAll(sel)].filter(r => {
+                const t = (r.innerText || '').toLowerCase();
+                if (!t || t.includes('no records found')) return false;
+                const cs = typeof window !== 'undefined' && window.getComputedStyle
+                    ? window.getComputedStyle(r) : null;
+                return !cs || (cs.display !== 'none' && cs.visibility !== 'hidden');
+            });
+            if (minCount !== null && minCount !== undefined && rows.length < minCount) return false;
+            return rows.some(r => {
+                const t = (r.innerText || '').toLowerCase();
+                return parts.every(p => t.includes(String(p).toLowerCase()));
+            });
+        }""",
+        arg=[row_sel, parts, expected_count],
         timeout=timeout_ms,
     )
 
 
 def click_and_confirm_write(page, act, click_fn, what, url_part=None, timeout_ms=15_000):
-    """Execute `click_fn`, waiting via `page.expect_response` for a matching POST/PUT 200 OK when available."""
+    """Execute `click_fn`, waiting via `page.expect_response` for a matching POST/PUT HTTP 200 OK when available."""
     resp = None
     if hasattr(page, "expect_response"):
         def _matcher(r):
@@ -407,17 +418,19 @@ def click_and_confirm_write(page, act, click_fn, what, url_part=None, timeout_ms
     if resp is not None:
         status = getattr(resp, "status", 200)
         resp_url = str(getattr(resp, "url", "") or "").split("?")[0]
-        if isinstance(status, int) and status >= 400:
-            # Give a short moment for any accompanying portal alert text (e.g. 400 page-conflict)
-            _wait_short_condition(page, lambda: any(BAD_ALERT.search(m) for m in act.dialogs), timeout_ms=800, step_ms=40)
+        if isinstance(status, int) and status != 200:
+            if status >= 400:
+                # Give a short moment for any accompanying portal alert text (e.g. 400 page-conflict)
+                _wait_short_condition(page, lambda: any(BAD_ALERT.search(m) for m in act.dialogs), timeout_ms=800, step_ms=40)
             act.check(what)
             raise RuntimeError(f"{what} failed with HTTP {status} from {resp_url}")
         log(f"{what}: confirmed HTTP {status} from {resp_url}")
     return resp
 
 
-def click_save(page, act, what, url_part=None):
-    buttons = page.locator("button:visible", has_text=re.compile(r"^\s*Save\s*$"))
+def click_save(page, act, what, url_part=None, pane_sel=None, expect_saved_alert=True):
+    btn_sel = f"{pane_sel} button:visible" if pane_sel else "button:visible"
+    buttons = page.locator(btn_sel, has_text=re.compile(r"^\s*Save\s*$"))
     count = buttons.count()
     if count != 1:
         if count:
@@ -426,8 +439,12 @@ def click_save(page, act, what, url_part=None):
             found = page.locator("button:visible").all_inner_texts()
         raise RuntimeError(f"{what}: expected one visible Save button, found {count}: {found}")
     click_and_confirm_write(page, act, lambda: buttons.first.click(), what, url_part=url_part, timeout_ms=15_000)
-    act.wait_for_saved_alert(timeout_ms=5_000)
-    act.check(what, expect_saved=True)
+    if expect_saved_alert:
+        act.wait_for_saved_alert(timeout_ms=5_000)
+        act.check(what, expect_saved=True)
+    else:
+        act.wait_for_saved_alert(timeout_ms=1_500)
+        act.check(what, expect_saved=False)
 
 
 def open_tab(page, tab_id, pane_id):

@@ -11,6 +11,7 @@ from .applog import AppLogger
 from .files import DEFAULT_BACKUP_LIMIT, atomic_write_text, create_verified_backup, file_signature
 
 CHROME_RESTART_KEYS = frozenset({"DEBUG_PORT", "CHROME_PROFILE_DIR", "CHROME_PATH"})
+_CORRUPTED_SYS_DEED_RE = re.compile(r"^(?:SYS[-_]?\d+)+DEED_NO$", re.IGNORECASE)
 
 
 class FieldType(str, Enum):
@@ -498,6 +499,11 @@ def render_updated_env(
         else:
             out_parts.append(b.raw)
 
+    # Ensure every non-final segment ends with a newline so keys can never concatenate onto one line
+    for i in range(len(out_parts) - 1):
+        if out_parts[i] and not out_parts[i].endswith(("\n", "\r")):
+            out_parts[i] += document.newline
+
     # Append newly added keys cleanly before trailing blank lines if present
     added_lines = []
     for key, val in updated_values.items():
@@ -515,6 +521,25 @@ def render_updated_env(
         return rendered_prefix + "".join(added_lines) + trailing_blank
 
     return "".join(out_parts)
+
+
+def _find_corrupted_deed_keys(doc: EnvDocument) -> list[str]:
+    """Return legacy corrupted DEED_NO keys such as 'SYS-01SYS-01...DEED_NO'."""
+    sid = (doc.values.get("SYSTEM_ID") or "").strip()
+    bad: list[str] = []
+    for key in doc.values:
+        if key == "DEED_NO":
+            continue
+        if _CORRUPTED_SYS_DEED_RE.match(key):
+            bad.append(key)
+            continue
+        if sid and len(sid) >= 2 and key.endswith("DEED_NO"):
+            prefix = key[:-len("DEED_NO")]
+            if prefix and len(prefix) % len(sid) == 0:
+                reps = len(prefix) // len(sid)
+                if prefix.casefold() == (sid * reps).casefold():
+                    bad.append(key)
+    return bad
 
 
 def chrome_restart_required(old_values: dict[str, str], new_values: dict[str, str], home: Path) -> bool:
@@ -555,8 +580,43 @@ class EnvService:
         sig = file_signature(self.env_path)
         if self.env_path.is_file():
             raw = self.env_path.read_bytes().decode("utf-8-sig", errors="replace")
-            return parse_env_text(raw, path=self.env_path, signature=sig)
+            doc = parse_env_text(raw, path=self.env_path, signature=sig)
+            corrupted = _find_corrupted_deed_keys(doc)
+            if corrupted:
+                doc = self._repair_corrupted_keys(doc, corrupted)
+            return doc
         return EnvDocument(path=self.env_path, bindings=[], values={}, signature=sig, newline="\n")
+
+    def _repair_corrupted_keys(self, doc: EnvDocument, corrupted_keys: list[str]) -> EnvDocument:
+        """Remove legacy corrupted DEED_NO keys cleanly with a verified backup."""
+        updated = dict(doc.values)
+        current_deed = (updated.get("DEED_NO") or "").strip()
+        if not current_deed:
+            for key in corrupted_keys:
+                candidate = (updated.get(key) or "").strip()
+                if candidate and re.fullmatch(r"\d+", candidate):
+                    updated["DEED_NO"] = candidate
+                    break
+        rendered = render_updated_env(doc, updated, removed_keys=set(corrupted_keys))
+        try:
+            backup_path = create_verified_backup(
+                self.env_path,
+                self.backups_dir,
+                keep=self.backup_limit,
+                tag="env_repair",
+            )
+            atomic_write_text(self.env_path, rendered, encoding="utf-8")
+            new_sig = file_signature(self.env_path)
+            if self.logger:
+                self.logger.info(
+                    f"Cleaned legacy corrupted .env key(s) ({', '.join(corrupted_keys)}); "
+                    f"backup={backup_path.name if backup_path else 'none'}"
+                )
+            return parse_env_text(rendered, path=self.env_path, signature=new_sig)
+        except Exception as exc:
+            if self.logger:
+                self.logger.warning(f"Could not auto-clean corrupted .env key(s): {exc}")
+            return doc
 
     def check_external_modification(self, loaded_doc: EnvDocument) -> None:
         current_sig = file_signature(self.env_path)

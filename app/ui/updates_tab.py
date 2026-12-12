@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QInputDialog,
+    QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ..core.controller import RunState
@@ -262,8 +265,13 @@ class UpdatesTab(QWidget):
         self.chk_delete_newer.setChecked(True)
         rb_controls.addWidget(self.chk_delete_newer)
         rb_controls.addStretch(1)
+        self.btn_import_rollback = QPushButton("Import .exe...")
+        self.btn_import_rollback.setToolTip(
+            "Load an older Automation-Setup.exe from disk (for example, extracted from GitHub Actions artifacts)."
+        )
         self.btn_delete_newer = QPushButton("Delete Newer Updates")
         self.btn_rollback = QPushButton("Rollback and Restart", objectName="danger")
+        rb_controls.addWidget(self.btn_import_rollback)
         rb_controls.addWidget(self.btn_delete_newer)
         rb_controls.addWidget(self.btn_rollback)
         rb_layout.addLayout(rb_controls)
@@ -292,6 +300,7 @@ class UpdatesTab(QWidget):
         self.btn_install.clicked.connect(self.install_update_clicked)
         self.btn_restart_update.clicked.connect(self.restart_and_update_clicked)
         self.btn_notes.clicked.connect(self._view_release_notes)
+        self.btn_import_rollback.clicked.connect(self._import_rollback_exe_clicked)
         self.btn_delete_newer.clicked.connect(self._delete_newer_updates_clicked)
         self.btn_rollback.clicked.connect(self.rollback_and_restart_clicked)
 
@@ -404,6 +413,7 @@ class UpdatesTab(QWidget):
         selected_rb = self.cmb_rollback_version.currentData() or st.installed_version
         newer_cached = self.update_service.newer_cached_installers(str(selected_rb or st.installed_version))
         can_rollback = (not in_progress) and bool(rb_vers)
+        self.btn_import_rollback.setEnabled(not in_progress)
         self.btn_rollback.setEnabled(can_rollback)
         self.btn_delete_newer.setEnabled((not in_progress) and bool(self.update_service.newer_cached_installers()))
         if rb_vers:
@@ -412,10 +422,18 @@ class UpdatesTab(QWidget):
                 if newer_cached
                 else "Older releases are ready for rollback."
             )
+            if st.releases_history_warning:
+                cached_txt = f"{cached_txt} ({st.releases_history_warning})"
             self.rollback_info_lbl.setText(cached_txt)
+        elif st.releases_history_warning:
+            self.rollback_info_lbl.setText(
+                f"{st.releases_history_warning} Check for updates again or click 'Import .exe...' "
+                "to load an older Automation-Setup.exe (for example from GitHub Actions artifacts)."
+            )
         else:
             self.rollback_info_lbl.setText(
-                "No older releases detected yet. Check for updates or keep a prior installer cached to roll back."
+                "No older GitHub Releases detected yet. Check for updates, or click 'Import .exe...' "
+                "to load a local older Automation-Setup.exe (such as a GitHub Actions artifact)."
             )
 
         if self.on_status_changed:
@@ -565,6 +583,52 @@ class UpdatesTab(QWidget):
             self.apply_status(st)
         except Exception as exc:
             QMessageBox.warning(self, f"{APP_NAME} - Rollback Selection", str(exc))
+
+    def _import_rollback_exe_clicked(self) -> None:
+        if self._busy:
+            return
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            f"{APP_NAME} - Select Older Installer (.exe)",
+            "",
+            "Windows Installer (*.exe)",
+        )
+        if not chosen:
+            return
+        src = Path(chosen)
+        try:
+            ver, _dest, st = self.update_service.import_local_rollback_installer(src)
+        except ValueError as exc:
+            if "Could not detect installer version" in str(exc):
+                ver_text, ok = QInputDialog.getText(
+                    self,
+                    f"{APP_NAME} - Installer Version",
+                    f"Enter the version of '{src.name}' (e.g. 1.0.2):",
+                    QLineEdit.EchoMode.Normal,
+                )
+                if not ok or not ver_text.strip():
+                    return
+                try:
+                    ver, _dest, st = self.update_service.import_local_rollback_installer(
+                        src,
+                        version_override=ver_text.strip(),
+                    )
+                except Exception as inner_exc:
+                    QMessageBox.warning(self, f"{APP_NAME} - Import Rollback Installer", str(inner_exc))
+                    return
+            else:
+                QMessageBox.warning(self, f"{APP_NAME} - Import Rollback Installer", str(exc))
+                return
+        except Exception as exc:
+            QMessageBox.warning(self, f"{APP_NAME} - Import Rollback Installer", str(exc))
+            return
+
+        self.apply_status(st)
+        QMessageBox.information(
+            self,
+            f"{APP_NAME} - Rollback Ready",
+            f"Imported v{ver} from '{src.name}'. Select it in 'Rollback version' and click 'Rollback and Restart' when ready.",
+        )
 
     def _delete_newer_updates_clicked(self) -> None:
         if self._busy:

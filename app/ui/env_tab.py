@@ -1,10 +1,10 @@
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFrame,
     QGridLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMessageBox,
-    QPlainTextEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from ..core.access import AccessSession, Level
@@ -39,6 +39,68 @@ OPTIONAL_DISPLAY_KEYS = (
 )
 
 
+class _ScrollSafeComboBox(QComboBox):
+    """Combo box that requires explicit focus before responding to mouse-wheel events."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _ScrollSafeSpinBox(QSpinBox):
+    """Spin box that requires explicit focus before responding to mouse-wheel events."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _ScrollSafeDoubleSpinBox(QDoubleSpinBox):
+    """Double spin box that requires explicit focus before responding to mouse-wheel events."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _UnfocusedWheelFilter(QObject):
+    """Guards QComboBox / QSpinBox / QDoubleSpinBox controls inside a scroll area."""
+
+    def __init__(self, scroll_area: QScrollArea | None = None, parent=None):
+        super().__init__(parent)
+        self._scroll_area = scroll_area
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if (
+            event.type() == QEvent.Type.Wheel
+            and isinstance(watched, (QComboBox, QSpinBox, QDoubleSpinBox))
+            and not watched.hasFocus()
+        ):
+            event.ignore()
+            if self._scroll_area is not None:
+                QApplication.sendEvent(self._scroll_area, event)
+            return True
+        return super().eventFilter(watched, event)
+
+
 @dataclass
 class FieldRow:
     key: str
@@ -56,7 +118,9 @@ class FieldRow:
     default_btn: QPushButton | None = None
     lock_badge: QLabel | None = None
     lock_btn: QPushButton | None = None
+    remove_btn: QPushButton | None = None
     touched_by_user: bool = False
+    marked_for_removal: bool = False
     group_name: str = ""
     search_text: str = ""
     row_widgets: tuple[QWidget, ...] = ()
@@ -269,6 +333,7 @@ class EnvTab(QWidget):
         # Scrollable form card
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
+        self._wheel_guard = _UnfocusedWheelFilter(self.scroll, self)
         self.card = QFrame(objectName="card")
         self.form_layout = QGridLayout(self.card)
         self.form_layout.setContentsMargins(22, 18, 22, 18)
@@ -362,10 +427,10 @@ class EnvTab(QWidget):
             return False
         for key, row in self._rows.items():
             if row.in_env_originally:
-                if row.current_value() != row.initial_value:
+                if row.marked_for_removal or row.current_value() != row.initial_value:
                     return True
             else:
-                if row.touched_by_user and row.current_value() != row.initial_value:
+                if not row.marked_for_removal and row.touched_by_user and row.current_value() != row.initial_value:
                     return True
         return False
 
@@ -430,6 +495,7 @@ class EnvTab(QWidget):
                 key, spec, initial, secret, is_sys, is_gemini
             )
             default_btn = None
+            remove_btn = None
             if (
                 not is_sys
                 and not is_gemini
@@ -439,6 +505,10 @@ class EnvTab(QWidget):
                 default_val_label = spec.default if spec.default != "" else "(empty)"
                 default_btn = QPushButton("Default", objectName="small")
                 default_btn.setToolTip(f"Reset to code default: {default_val_label}")
+            elif spec is None:
+                remove_btn = QPushButton("Remove", objectName="small")
+                remove_btn.setCheckable(True)
+                remove_btn.setToolTip(f"Mark custom variable '{key}' for removal on Save")
 
             err_lbl = QLabel("", objectName="error")
             err_lbl.setWordWrap(True)
@@ -457,6 +527,8 @@ class EnvTab(QWidget):
                 ctrl_box.addWidget(clear_btn)
             if default_btn is not None:
                 ctrl_box.addWidget(default_btn)
+            if remove_btn is not None:
+                ctrl_box.addWidget(remove_btn)
             if lock_badge is not None:
                 ctrl_box.addWidget(lock_badge)
             if lock_btn is not None:
@@ -489,6 +561,7 @@ class EnvTab(QWidget):
                 default_btn=default_btn,
                 lock_badge=lock_badge,
                 lock_btn=lock_btn,
+                remove_btn=remove_btn,
                 touched_by_user=(key in self._extra_keys),
                 group_name=group_name,
                 search_text=" ".join(
@@ -498,6 +571,8 @@ class EnvTab(QWidget):
             )
             if default_btn is not None:
                 default_btn.clicked.connect(lambda _=False, r=field_row: self._reset_row_to_default(r))
+            if remove_btn is not None:
+                remove_btn.toggled.connect(lambda checked, r=field_row: self._on_toggle_remove_row(r, checked))
             self._rows[key] = field_row
             self._wire_change_signals(field_row)
             row_idx += 1
@@ -509,6 +584,11 @@ class EnvTab(QWidget):
         self.form_layout.setRowStretch(row_idx + 1, 1)
         self.form_layout.setColumnStretch(1, 3)
         self.form_layout.setColumnStretch(2, 0)
+        for cls in (QComboBox, QSpinBox, QDoubleSpinBox):
+            for ctrl in self.card.findChildren(cls):
+                ctrl.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+                if not isinstance(ctrl, (_ScrollSafeComboBox, _ScrollSafeSpinBox, _ScrollSafeDoubleSpinBox)):
+                    ctrl.installEventFilter(self._wheel_guard)
         self._apply_search(self.search_input.text())
 
     def _apply_search(self, text: str = "") -> None:
@@ -549,7 +629,7 @@ class EnvTab(QWidget):
             return cb, None, None, None, None, None
 
         if ft == FieldType.ENUM and spec is not None:
-            combo = QComboBox()
+            combo = _ScrollSafeComboBox()
             if spec.default:
                 combo.addItem(f"Default ({spec.default})", "")
             for choice in spec.choices:
@@ -722,6 +802,15 @@ class EnvTab(QWidget):
         self._validate_row(row)
         self._update_buttons()
 
+    def _on_toggle_remove_row(self, row: FieldRow, checked: bool) -> None:
+        row.marked_for_removal = bool(checked)
+        row.touched_by_user = True
+        row.widget.setEnabled(not checked)
+        if row.remove_btn is not None:
+            row.remove_btn.setText("Undo" if checked else "Remove")
+        self._validate_row(row)
+        self._update_buttons()
+
     def _on_toggle_show_all(self) -> None:
         if self._doc is None:
             return
@@ -739,7 +828,9 @@ class EnvTab(QWidget):
 
     def _validate_row(self, row: FieldRow) -> str | None:
         val = row.current_value()
-        if not row.in_env_originally and not row.touched_by_user:
+        if row.marked_for_removal:
+            err = None
+        elif not row.in_env_originally and not row.touched_by_user:
             err = None
         elif row.spec is not None and row.spec.field_type == FieldType.ENUM and val == "":
             err = None  # "Default (<code_default>)" -> removes/omits key so code default applies
@@ -770,6 +861,10 @@ class EnvTab(QWidget):
         values: dict[str, str] = {}
         removed: set[str] = set()
         for key, row in self._rows.items():
+            if row.marked_for_removal:
+                if row.in_env_originally:
+                    removed.add(key)
+                continue
             val = row.current_value()
             if row.spec is not None and row.spec.field_type == FieldType.ENUM and val == "":
                 if row.in_env_originally:

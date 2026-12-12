@@ -220,6 +220,122 @@ class EnvServiceTests(unittest.TestCase):
         self.assertTrue(chrome_restart_required(old_vals, dict(old_vals, CHROME_PROFILE_DIR="prof2"), self.home))
         self.assertTrue(chrome_restart_required(old_vals, dict(old_vals, CHROME_PATH=r"C:\chrome.exe"), self.home))
 
+    def test_load_repairs_legacy_corrupted_sys_deed_key_with_backup(self):
+        self.env_path.write_text(
+            'SYSTEM_ID=SYS-01\nLOGIN_BUTTON_SELECTOR=#btn\nCUSTOM_KEEP="ok"\n'
+            "SYS-01SYS-01SYS-01SYS-01SYS-01SYS-01DEED_NO=\n",
+            encoding="utf-8",
+        )
+        doc = self.svc.load()
+        self.assertNotIn("SYS-01SYS-01SYS-01SYS-01SYS-01SYS-01DEED_NO", doc.values)
+        self.assertEqual(doc.values.get("CUSTOM_KEEP"), "ok")
+        self.assertEqual(doc.values.get("LOGIN_BUTTON_SELECTOR"), "#btn")
+        self.assertNotIn("SYS-01", self.env_path.read_text(encoding="utf-8").splitlines()[-1])
+        backups = list_backups(self.env_path, self.backups_dir)
+        self.assertTrue(any("env_repair_" in b.name for b in backups))
+
+        # Numeric value in a corrupted key is rescued if DEED_NO is absent
+        self.env_path.write_text(
+            'SYSTEM_ID=SYS-01\nSYS-01DEED_NO="12345"\n',
+            encoding="utf-8",
+        )
+        doc2 = self.svc.load()
+        self.assertNotIn("SYS-01DEED_NO", doc2.values)
+        self.assertEqual(doc2.values.get("DEED_NO"), "12345")
+
+    def test_save_repeatedly_when_last_line_lacked_newline_never_concatenates_keys(self):
+        self.env_path.write_text("SYSTEM_ID=SYS-01\nLOGIN_BUTTON_SELECTOR=#btn", encoding="utf-8")
+        for deed in ("111", "222"):
+            doc = self.svc.load()
+            vals = dict(doc.values)
+            vals["DEED_NO"] = deed
+            self.svc.save_now(doc, vals)
+        reloaded = self.svc.load()
+        self.assertEqual(reloaded.values["SYSTEM_ID"], "SYS-01")
+        self.assertEqual(reloaded.values["LOGIN_BUTTON_SELECTOR"], "#btn")
+        self.assertEqual(reloaded.values["DEED_NO"], "222")
+        self.assertNotIn("SYS-01", "".join(k for k in reloaded.values if k != "SYSTEM_ID"))
+
+
+class EnvTabWheelGuardTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name)
+        self.env_path = self.home / ".env"
+        self.env_path.write_text(SAMPLE_ENV, encoding="utf-8")
+        self.svc = EnvService(self.env_path, ROOT / "config" / ".env.example", self.home / "backups")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_volume_failure_and_combos_require_focus_for_wheel_events(self):
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QWheelEvent
+        from PySide6.QtWidgets import QApplication, QComboBox, QDoubleSpinBox, QSpinBox
+        from app.core.access import AccessSession
+        from app.ui.env_tab import EnvTab
+
+        app = QApplication.instance() or QApplication([])
+        safe_restart = mock.MagicMock()
+        safe_restart.controller = mock.MagicMock()
+        safe_restart.pending.return_value = None
+        tab = EnvTab(self.svc, safe_restart, access.AccessSession(access.LocalBackend()))
+        try:
+            tab.show()
+            app.processEvents()
+
+            combos = tab.card.findChildren(QComboBox)
+            self.assertGreater(len(combos), 0)
+            for cls in (QComboBox, QSpinBox, QDoubleSpinBox):
+                for ctrl in tab.card.findChildren(cls):
+                    self.assertEqual(ctrl.focusPolicy(), Qt.FocusPolicy.StrongFocus)
+
+            vol_combo = tab._rows["ON_VOLUME_FAILURE"].widget
+            self.assertIsInstance(vol_combo, QComboBox)
+            self.assertFalse(vol_combo.hasFocus())
+            before_idx = vol_combo.currentIndex()
+            before_val = tab._rows["ON_VOLUME_FAILURE"].current_value()
+
+            wheel_ev = QWheelEvent(
+                QPointF(10, 10),
+                QPointF(10, 10),
+                QPointF(0, 0).toPoint(),
+                QPointF(0, -120).toPoint(),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            QApplication.sendEvent(vol_combo, wheel_ev)
+            app.processEvents()
+
+            self.assertFalse(wheel_ev.isAccepted())
+            self.assertEqual(vol_combo.currentIndex(), before_idx)
+            self.assertEqual(tab._rows["ON_VOLUME_FAILURE"].current_value(), before_val)
+
+            # Even a raw QSpinBox guarded inside tab.card must ignore unfocused wheel events
+            raw_spin = QSpinBox(tab.card)
+            raw_spin.setRange(0, 10)
+            raw_spin.setValue(3)
+            raw_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            raw_spin.installEventFilter(tab._wheel_guard)
+            spin_wheel = QWheelEvent(
+                QPointF(10, 10),
+                QPointF(10, 10),
+                QPointF(0, 0).toPoint(),
+                QPointF(0, 120).toPoint(),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            QApplication.sendEvent(raw_spin, spin_wheel)
+            app.processEvents()
+            self.assertEqual(raw_spin.value(), 3)
+        finally:
+            tab.close()
+            app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

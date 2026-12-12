@@ -630,6 +630,147 @@ class UpdateSystemTests(unittest.TestCase):
         self.assertIsInstance(captured_contexts[0], ssl.SSLContext)
         self.assertEqual(captured_contexts[0].verify_mode, ssl.CERT_REQUIRED)
 
+    def test_releases_atom_fallback_persisted_catalog_and_import_rollback_installer(self):
+        from app.core.version_service import VersionInfo
+
+        def _make_versioned_pe(major: int, minor: int, patch: int, size: int = 8192) -> bytes:
+            buf = bytearray(_make_fake_pe_bytes(size))
+            ms = (major << 16) | minor
+            ls = patch << 16
+            struct.pack_into("<6I", buf, 1024, 0xFEEF04BD, 0x00010000, ms, ls, ms, ls)
+            return bytes(buf)
+
+        pe_200 = _make_versioned_pe(2, 0, 0)
+        pe_102 = _make_versioned_pe(1, 0, 2)
+        pe_101 = _make_versioned_pe(1, 0, 1)
+        sha_200 = compute_sha256_bytes(pe_200)
+        sha_102 = compute_sha256_bytes(pe_102)
+        sha_101 = compute_sha256_bytes(pe_101)
+
+        m_200 = {
+            "version": "2.0.0",
+            "minimum_supported_version": "1.0.0",
+            "release_date": "2026-12-11T00:00:00Z",
+            "download_url": "https://github.com/example-owner/Automation/releases/download/v2.0.0/Automation-Setup.exe",
+            "sha256": sha_200,
+            "mandatory": False,
+            "release_notes": "Release 2.0.0",
+        }
+        m_102 = {
+            "version": "1.0.2",
+            "minimum_supported_version": "1.0.0",
+            "release_date": "2026-12-10T00:00:00Z",
+            "download_url": "https://github.com/example-owner/Automation/releases/download/v1.0.2/Automation-Setup.exe",
+            "sha256": sha_102,
+            "mandatory": False,
+            "release_notes": "Release 1.0.2",
+        }
+        atom_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from Automation</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v2.0.0</id>
+    <updated>2026-12-11T00:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/example-owner/Automation/releases/tag/v2.0.0"/>
+    <title>v2.0.0</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.0.2</id>
+    <updated>2026-12-10T00:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/example-owner/Automation/releases/tag/v1.0.2"/>
+    <title>v1.0.2</title>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v1.0.1</id>
+    <updated>2026-12-09T00:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/example-owner/Automation/releases/tag/v1.0.1"/>
+    <title>v1.0.1</title>
+  </entry>
+</feed>"""
+
+        def fake_urlopen(req, timeout=15.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "api.github.com/repos/example-owner/Automation/releases" in url:
+                raise urllib.error.HTTPError(url, 403, "API rate limit exceeded", {}, None)
+            if url.endswith("/releases.atom"):
+                return _FakeHTTPResponse(atom_xml, headers={"Content-Length": str(len(atom_xml))})
+            if url.endswith("/releases/latest/download/latest.json") or url.endswith("/v2.0.0/latest.json"):
+                b = json.dumps(m_200).encode("utf-8")
+                return _FakeHTTPResponse(b, headers={"Content-Length": str(len(b))})
+            if url.endswith("/v1.0.2/latest.json"):
+                b = json.dumps(m_102).encode("utf-8")
+                return _FakeHTTPResponse(b, headers={"Content-Length": str(len(b))})
+            if url.endswith("/v1.0.1/SHA256SUMS.txt"):
+                b = f"{sha_101}  Automation-Setup.exe\n".encode("utf-8")
+                return _FakeHTTPResponse(b, headers={"Content-Length": str(len(b))})
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+        now = [200000.0]
+        ctl = FakeController(self.paths)
+        cfg = UpdateConfig(repository="example-owner/Automation", auto_check=True)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            rels = fetch_github_releases("example-owner/Automation")
+            self.assertEqual([r.version for r in rels], ["2.0.0", "1.0.2", "1.0.1"])
+
+            with mock.patch(
+                "app.core.update_service.load_version_info",
+                return_value=VersionInfo(
+                    app_name="Automation",
+                    version="1.0.3",
+                    build_number="1",
+                    data_schema_version=1,
+                    install_dir=self.root,
+                    data_dir=self.home,
+                ),
+            ):
+                svc_103 = UpdateService(paths=self.paths, controller=ctl, logger=self.logger, config=cfg, clock=lambda: now[0])
+                st_103 = svc_103.check_for_updates(force=True)
+                self.assertEqual(st_103.rollback_versions, ["1.0.2", "1.0.1"])
+                self.assertFalse(svc_103.should_auto_check())
+
+            # Upgrade to v2.0.0 within the 24h window: persisted releases show rollback immediately AND triggers refresh once
+            with mock.patch(
+                "app.core.update_service.load_version_info",
+                return_value=VersionInfo(
+                    app_name="Automation",
+                    version="2.0.0",
+                    build_number="1",
+                    data_schema_version=1,
+                    install_dir=self.root,
+                    data_dir=self.home,
+                ),
+            ):
+                svc_200 = UpdateService(paths=self.paths, controller=ctl, logger=self.logger, config=cfg, clock=lambda: now[0] + 60.0)
+                st_boot = svc_200.status()
+                self.assertEqual(st_boot.rollback_versions, ["1.0.2", "1.0.1"])
+                self.assertTrue(svc_200.should_auto_check())
+                st_after = svc_200.check_for_updates(force=False)
+                self.assertFalse(svc_200.should_auto_check())
+                self.assertEqual(st_after.rollback_versions, ["1.0.2", "1.0.1"])
+
+                # Importing an artifact installer named generically 'Automation-Setup.exe' extracts 1.0.2 from PE metadata
+                artifact_exe = self.root / "actions_artifact" / "Automation-Setup.exe"
+                artifact_exe.parent.mkdir(parents=True, exist_ok=True)
+                artifact_exe.write_bytes(pe_102)
+                ver, cached_dest, st_imp = svc_200.import_local_rollback_installer(artifact_exe)
+                self.assertEqual(ver, "1.0.2")
+                self.assertTrue(cached_dest.is_file())
+                self.assertEqual(cached_dest.name, "Automation-Setup-1.0.2.exe")
+                self.assertIn("1.0.2", st_imp.local_rollback_versions)
+                self.assertEqual(st_imp.selected_rollback_version, "1.0.2")
+
+                # Reject importing same/newer version and invalid executable
+                same_exe = self.root / "actions_artifact" / "Automation-Setup-2.0.0.exe"
+                same_exe.write_bytes(pe_200)
+                with self.assertRaises(ValueError):
+                    svc_200.import_local_rollback_installer(same_exe)
+
+                bad_exe = self.root / "actions_artifact" / "bad.exe"
+                bad_exe.write_bytes(b"NOT_A_PE")
+                with self.assertRaises(ValueError):
+                    svc_200.import_local_rollback_installer(bad_exe)
+
 
 def compute_sha256_bytes(data: bytes) -> str:
     import hashlib

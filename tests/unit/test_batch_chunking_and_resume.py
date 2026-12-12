@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -889,6 +890,252 @@ class BatchExtractProgressLoggingTests(unittest.TestCase):
         self.assertNotIn("progress:", emitted[0])
         self.assertIn("Batch status   : JOB_STATE_SUCCEEDED | poll #2 | elapsed ", emitted[1])
         self.assertIn("| progress: 5/5 (failed: 0)", emitted[1])
+
+
+class DownloadsStemReuseAndStage2ExclusionTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self._tmp.name) / "data"
+        (self.home / "downloads").mkdir(parents=True)
+        (self.home / "returned_data").mkdir(parents=True)
+
+        make_worklist_xlsx(
+            self.home / "worklist.xlsx",
+            [[1, "Purnea Sadar", 1985, 5, 1, 20, "NEW"]],
+        )
+        make_thana_xlsx(self.home / "THANA_NO.xlsx", [["Purnea Sadar", "Krityanand Nagar", "341", "Banaili"]])
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_stem_scan_reuses_portal_vol_id_deficit_downloads_only_missing_and_excludes_valid_json(self):
+        from automation_engine.excel import thana, worklist
+
+        out_dir = self.home / "downloads"
+        all_pending = [str(d) for d in range(101, 113)]  # 12 pending on portal, target_deeds=10
+
+        # 101..105 already exist under portal vol_id=87 (differs from worklist volume_no=5!) without meta.json
+        for d in range(101, 106):
+            folder = out_dir / f"deed_{d}_1985_vol87"
+            _make_1page_pdf(folder / f"87_{d}_1985.pdf")
+        valid_extracted = {
+            "Presentation Date": "10-01-1985",
+            "Registration Date": "12-01-1985",
+            "Parties": [["Executant", "Ram", "Shyam"], ["Claimant", "Mohan", "Sohan"]],
+            "Properties": [["Banaili", "", "22", "45"]],
+        }
+        # 101..103 have valid _extracted.json; 104 has corrupt/empty _extracted.json -> MUST NOT skip Stage 2!
+        for d in range(101, 104):
+            (out_dir / f"deed_{d}_1985_vol87" / f"87_{d}_1985_extracted.json").write_text(
+                json.dumps(valid_extracted), encoding="utf-8"
+            )
+        (out_dir / "deed_104_1985_vol87" / "87_104_1985_extracted.json").write_text("", encoding="utf-8")
+
+        class _Loc:
+            def __init__(self, visible=False, inner=""):
+                self._v = visible
+                self._inner = inner
+
+            def click(self, timeout=None):
+                return None
+
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+            def is_visible(self):
+                return self._v
+
+            def count(self):
+                return 0
+
+            def inner_text(self):
+                return self._inner
+
+            @property
+            def first(self):
+                return self
+
+        class _SugItem:
+            def __init__(self, label):
+                self._label = label
+
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+            def inner_text(self):
+                return self._label
+
+        class _Page:
+            url = "https://portal/digitize/metaDataCreation"
+
+            def on(self, *_a):
+                return None
+
+            def locator(self, sel, has_text=None, **_kw):
+                if "#deed_suggestions" in sel and has_text is not None:
+                    digits = "".join(ch for ch in getattr(has_text, "pattern", "") if ch.isdigit())
+                    return _SugItem(digits)
+                return _Loc(visible=(sel in ("#deed_status", "#deed_no")))
+
+            def go_back(self, wait_until=None):
+                return None
+
+            def wait_for_timeout(self, _ms):
+                return None
+
+        fake_pw_cm = mock.MagicMock()
+        fake_pw_cm.__enter__.return_value = SimpleNamespace()
+        fake_pw_cm.__exit__.return_value = False
+
+        downloaded_labels = []
+        stage2_names = []
+        filled_deeds = []
+
+        def fake_download_selected(_page, item, row_cells, status):
+            lbl = item.inner_text().strip()
+            assert int(lbl) >= 106, f"Must not re-download local PDF for deed {lbl}"
+            downloaded_labels.append(lbl)
+            folder = out_dir / f"deed_{lbl}_1985_vol87"
+            _make_1page_pdf(folder / f"87_{lbl}_1985.pdf")
+            (folder / "meta.json").write_text(
+                json.dumps(
+                    {
+                        "volume_id": "87",
+                        "doct_no": lbl,
+                        "presentation_year": "1985",
+                        "list_row": row_cells,
+                        "list_status": status,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return folder
+
+        def fake_run_batch(pdfs, **_kw):
+            stage2_names.extend(Path(p).name for p in pdfs)
+            for p in pdfs:
+                p = Path(p)
+                (p.parent / f"{p.stem}_extracted.json").write_text(json.dumps(valid_extracted), encoding="utf-8")
+            return batch_extract.BatchExtractionSummary(
+                submitted_pdfs=[Path(p).resolve() for p in pdfs],
+                succeeded_pdfs=[Path(p).resolve() for p in pdfs],
+            )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AUTOMATION_HOME": str(self.home),
+                "RETURNED_DIR": str(self.home / "returned_data"),
+                "ONLY_VOLUMES": "5",
+                "ONLY_YEAR": "1985",
+                "LIST_ORDER": "P",
+                "AUTO_SUBMIT": "true",
+            },
+        ), \
+             mock.patch.object(worklist, "WORKLIST_FILE", self.home / "worklist.xlsx"), \
+             mock.patch.object(worklist, "WORKLIST_JSON", self.home / "returned_data" / "worklist.json"), \
+             mock.patch.object(thana, "THANA_FILE", self.home / "THANA_NO.xlsx"), \
+             mock.patch.object(deed, "OUT_DIR", out_dir), \
+             mock.patch.object(batch_runner, "OUT_DIR", out_dir), \
+             mock.patch.object(batch_runner, "sync_playwright", return_value=fake_pw_cm), \
+             mock.patch.object(batch_runner, "launch_or_attach", return_value=(None, _Page())), \
+             mock.patch.object(batch_runner, "login", return_value=True), \
+             mock.patch.object(batch_runner, "dl_open_volume", return_value=["1", "Purnea Sadar", "1985", "5", "1"]), \
+             mock.patch.object(batch_runner, "return_to_list", return_value=None), \
+             mock.patch.object(deed, "reload_list", return_value=deed.ListResult(True, all_pending)), \
+             mock.patch.object(deed, "_download_selected", side_effect=fake_download_selected), \
+             mock.patch.object(batch_runner, "run_batch_extraction", side_effect=fake_run_batch), \
+             mock.patch.object(batch_runner, "_open_deed_form_on_search_index", side_effect=lambda _p, it: filled_deeds.append(it.deed)), \
+             mock.patch.object(batch_runner, "fill_all", return_value=[]), \
+             mock.patch.object(batch_runner, "submit_deed", return_value=None), \
+             mock.patch.object(batch_runner, "_ensure_search_index_after_fill", return_value=None):
+            res = batch_runner.run_batch(target_deeds=10)
+
+        # 5 reused (101..105) + 5 newly downloaded (106..110) = 10 total; 111..112 untouched
+        self.assertEqual(downloaded_labels, ["106", "107", "108", "109", "110"])
+        # Stage 2 excluded 101..103 (valid JSON), kept 104 (empty JSON) + 105 + 106..110 = 7 PDFs
+        self.assertEqual(
+            stage2_names,
+            [
+                "87_104_1985.pdf",
+                "87_105_1985.pdf",
+                "87_106_1985.pdf",
+                "87_107_1985.pdf",
+                "87_108_1985.pdf",
+                "87_109_1985.pdf",
+                "87_110_1985.pdf",
+            ],
+        )
+        self.assertEqual(filled_deeds, [str(d) for d in range(101, 111)])
+        self.assertEqual(res["filled"], 10)
+
+        # Second scenario: reset state & all 10 already have valid PDF + valid _extracted.json -> 0 downloads & Stage 2 completely skipped
+        (out_dir / "state.json").unlink(missing_ok=True)
+        (self.home / "returned_data" / "batch_done.json").unlink(missing_ok=True)
+        (self.home / "returned_data" / "batch_download_state.json").unlink(missing_ok=True)
+        filled_all_10 = []
+        with mock.patch.dict(
+            os.environ,
+            {
+                "AUTOMATION_HOME": str(self.home),
+                "RETURNED_DIR": str(self.home / "returned_data"),
+                "ONLY_VOLUMES": "5",
+                "ONLY_YEAR": "1985",
+                "LIST_ORDER": "P",
+                "AUTO_SUBMIT": "true",
+            },
+        ), \
+             mock.patch.object(worklist, "WORKLIST_FILE", self.home / "worklist.xlsx"), \
+             mock.patch.object(worklist, "WORKLIST_JSON", self.home / "returned_data" / "worklist.json"), \
+             mock.patch.object(thana, "THANA_FILE", self.home / "THANA_NO.xlsx"), \
+             mock.patch.object(deed, "OUT_DIR", out_dir), \
+             mock.patch.object(batch_runner, "OUT_DIR", out_dir), \
+             mock.patch.object(batch_runner, "sync_playwright", return_value=fake_pw_cm), \
+             mock.patch.object(batch_runner, "launch_or_attach", return_value=(None, _Page())), \
+             mock.patch.object(batch_runner, "login", return_value=True), \
+             mock.patch.object(batch_runner, "dl_open_volume", return_value=["1", "Purnea Sadar", "1985", "5", "1"]), \
+             mock.patch.object(batch_runner, "return_to_list", return_value=None), \
+             mock.patch.object(deed, "reload_list", return_value=deed.ListResult(True, all_pending)), \
+             mock.patch.object(deed, "_download_selected", side_effect=AssertionError("Must download 0 PDFs")), \
+             mock.patch.object(batch_runner, "run_batch_extraction", side_effect=AssertionError("Must skip Stage 2")), \
+             mock.patch.object(batch_runner, "_open_deed_form_on_search_index", side_effect=lambda _p, it: filled_all_10.append(it.deed)), \
+             mock.patch.object(batch_runner, "fill_all", return_value=[]), \
+             mock.patch.object(batch_runner, "submit_deed", return_value=None), \
+             mock.patch.object(batch_runner, "_ensure_search_index_after_fill", return_value=None):
+            res2 = batch_runner.run_batch(target_deeds=10)
+        self.assertEqual(filled_all_10, [str(d) for d in range(101, 111)])
+        self.assertEqual(res2["filled"], 10)
+        self.assertEqual(res2["extracted"], 10)
+
+    def test_find_existing_deed_rejects_empty_or_non_pdf_and_validates_extracted_json(self):
+        out_dir = self.home / "downloads"
+        sig = "purnea sadar|1985|5|1"
+
+        empty_folder = out_dir / "deed_201_1985_vol87"
+        empty_folder.mkdir(parents=True, exist_ok=True)
+        (empty_folder / "87_201_1985.pdf").write_bytes(b"")
+        self.assertIsNone(deed.find_existing_deed(out_dir, sig, "201"))
+
+        bad_folder = out_dir / "deed_202_1985_vol87"
+        bad_folder.mkdir(parents=True, exist_ok=True)
+        (bad_folder / "87_202_1985.pdf").write_bytes(b"<html>not a pdf</html>")
+        self.assertIsNone(deed.find_existing_deed(out_dir, sig, "202"))
+
+        good_folder = out_dir / "deed_203_1985_vol87"
+        good_pdf = good_folder / "87_203_1985.pdf"
+        _make_1page_pdf(good_pdf)
+        self.assertEqual(deed.find_existing_deed(out_dir, sig, "203"), (good_folder, good_pdf))
+
+        json_path = good_folder / "87_203_1985_extracted.json"
+        self.assertFalse(batch_extract.has_valid_extracted_json(good_pdf))
+        json_path.write_text("", encoding="utf-8")
+        self.assertFalse(batch_extract.has_valid_extracted_json(good_pdf))
+        json_path.write_text("{invalid json", encoding="utf-8")
+        self.assertFalse(batch_extract.has_valid_extracted_json(good_pdf))
+        json_path.write_text("null", encoding="utf-8")
+        self.assertFalse(batch_extract.has_valid_extracted_json(good_pdf))
+        json_path.write_text('{"Presentation Date": "10-01-1985"}', encoding="utf-8")
+        self.assertTrue(batch_extract.has_valid_extracted_json(good_pdf))
 
 
 if __name__ == "__main__":

@@ -16,11 +16,12 @@ from .update_installer import (
     PostUpdateOutcome,
     delete_newer_installers,
     evaluate_post_update_startup,
+    import_rollback_installer,
     list_local_rollback_installers,
     list_newer_cached_installers,
     prepare_and_launch_update,
 )
-from .update_manifest import UpdateManifest, fetch_github_releases, fetch_manifest, sanitize_url_for_log
+from .update_manifest import UpdateManifest, fetch_github_releases, fetch_manifest, parse_manifest, sanitize_url_for_log
 from .update_verifier import VerificationResult, check_authenticode_signature, is_valid_pe_executable, verify_installer
 from .version_service import compare_versions, is_newer_version, is_version_below, load_version_info, parse_semver
 
@@ -91,6 +92,7 @@ class UpdateStatus:
     local_rollback_versions: list[str] = field(default_factory=list)
     selected_version: str = ""
     selected_rollback_version: str = ""
+    releases_history_warning: str = ""
 
 
 def load_update_config(config_path: Path | None = None) -> UpdateConfig:
@@ -142,6 +144,7 @@ class UpdateService:
         self._clock = clock
         self._lock = threading.RLock()
         self._cancel_download = False
+        self._last_checked_installed_version = ""
 
         installed = load_version_info(home=self.paths.home).version
         self._status = UpdateStatus(
@@ -209,6 +212,32 @@ class UpdateService:
             self._status.last_result = str(data["last_result"])
         if "auto_check_enabled" in data:
             self._status.auto_check_enabled = bool(data["auto_check_enabled"])
+        if data.get("last_checked_installed_version"):
+            self._last_checked_installed_version = str(data["last_checked_installed_version"])
+        if data.get("releases_history_warning"):
+            self._status.releases_history_warning = str(data["releases_history_warning"])
+
+        raw_releases = data.get("available_releases")
+        if isinstance(raw_releases, list) and raw_releases:
+            restored: list[UpdateManifest] = []
+            for item in raw_releases:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    restored.append(parse_manifest(item, allow_local_http=True))
+                except Exception:
+                    continue
+            if restored:
+                restored.sort(key=lambda m: parse_semver(m.version), reverse=True)
+                self._status.available_releases = restored
+                installed = self._status.installed_version
+                self._status.upgrade_versions = [
+                    m.version for m in restored if is_newer_version(m.version, installed)
+                ]
+                saved_last_result = self._status.last_result
+                self._apply_selected_manifest_locked(restored[0])
+                if saved_last_result and saved_last_result != "Not checked yet":
+                    self._status.last_result = saved_last_result
 
     def _save_persisted_state(self) -> None:
         try:
@@ -219,6 +248,20 @@ class UpdateService:
                 "last_check_time": self._status.last_check_time,
                 "last_result": self._status.last_result,
                 "auto_check_enabled": self._status.auto_check_enabled,
+                "last_checked_installed_version": self._last_checked_installed_version,
+                "releases_history_warning": self._status.releases_history_warning,
+                "available_releases": [
+                    {
+                        "version": m.version,
+                        "minimum_supported_version": m.minimum_supported_version,
+                        "release_date": m.release_date,
+                        "download_url": m.download_url,
+                        "sha256": m.sha256,
+                        "mandatory": m.mandatory,
+                        "release_notes": m.release_notes,
+                    }
+                    for m in self._status.available_releases
+                ],
             }
             tmp = sf.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
@@ -319,6 +362,12 @@ class UpdateService:
         with self._lock:
             if not self._status.auto_check_enabled or not self._config.is_configured:
                 return False
+            if self._status.last_check_epoch > 0.0 and (
+                not self._last_checked_installed_version
+                or self._last_checked_installed_version != self._status.installed_version
+                or (bool((self._config.repository or "").strip()) and not self._status.available_releases)
+            ):
+                return True
             interval_s = max(60.0, float(self._config.check_interval_hours) * 3600.0)
             return (self._clock() - self._status.last_check_epoch) >= interval_s
 
@@ -361,6 +410,7 @@ class UpdateService:
             manifest_exc = exc
 
         extra_releases: list[UpdateManifest] = []
+        releases_warning = ""
         fetcher = self._releases_fetcher
         if fetcher is None and (self._config.repository or "").strip():
             fetcher = fetch_github_releases
@@ -370,8 +420,14 @@ class UpdateService:
                     self._config.repository,
                     headers=self._auth_headers(),
                 ) or []
-            except Exception:
+            except Exception as exc:
                 extra_releases = []
+                releases_warning = f"Older release list unavailable ({exc})."
+                self._log(
+                    "WARNING",
+                    f"Release history lookup failed ({self._config.repository}): {exc}",
+                    step="UpdateCheck",
+                )
 
         if manifest is None and extra_releases:
             manifest = extra_releases[0]
@@ -391,6 +447,8 @@ class UpdateService:
                 self._status.state = UpdateState.FAILED
                 self._status.error_message = err_msg
                 self._status.last_result = err_msg
+                self._status.releases_history_warning = releases_warning
+                self._last_checked_installed_version = self._status.installed_version
                 self._refresh_rollback_catalog_locked()
                 self._save_persisted_state()
             self._log(
@@ -414,6 +472,8 @@ class UpdateService:
             installed = self._status.installed_version
             upgrades = [m.version for m in all_releases if is_newer_version(m.version, installed)]
             self._status.upgrade_versions = upgrades
+            self._status.releases_history_warning = releases_warning
+            self._last_checked_installed_version = installed
 
             # Default update selection is ALWAYS newest available release
             default_rel = all_releases[0] if all_releases else manifest
@@ -450,6 +510,39 @@ class UpdateService:
                 raise ValueError(f"Rollback version {norm!r} is not available.")
             self._status.selected_rollback_version = norm
             return self.status()
+
+    def import_local_rollback_installer(
+        self,
+        source_path: Path,
+        version_override: str = "",
+    ) -> tuple[str, Path, UpdateStatus]:
+        """Validate and cache a local older setup .exe (e.g. from GitHub Actions artifacts) for rollback."""
+        with self._lock:
+            installed = self._status.installed_version
+        ver, dest = import_rollback_installer(
+            source_path=source_path,
+            updates_dir=self.updates_dir,
+            installed_version=installed,
+            version_override=version_override,
+            data_dir=self.paths.home,
+            expected_publisher=self._config.expected_publisher,
+            require_signature=self._config.require_signature,
+            signature_checker=self._signature_checker,
+        )
+        with self._lock:
+            self._refresh_rollback_catalog_locked()
+            self._status.selected_rollback_version = ver
+            self._status.last_result = f"Imported rollback installer v{ver} ({dest.name})."
+            self._status.error_message = ""
+            self._save_persisted_state()
+            st = self.status()
+        self._log(
+            "INFO",
+            f"Imported local rollback installer v{ver}: {dest}",
+            step="UpdateRollback",
+            target_version=ver,
+        )
+        return ver, dest, st
 
     def newer_cached_installers(self, keep_version: str = "") -> list[Path]:
         with self._lock:

@@ -7,6 +7,24 @@
 - The Master-gated Explorer opens at the repository in development and the selected runtime-data folder in packaged builds, avoiding the installed DLL directory.
 - The notification center displays individual cards with read/unread state and a Mark as read action; the top-bar count shows unread notifications.
 
+## [1.0.4] - 2026-12-12
+
+### Fixed — Batch Execution Local PDF Reuse & Stage 2 Skip
+- Scan `downloads/` immediately after the Search Index deed list loads for the active `(office, year, volume, book)`, matching `deed_<no>_<year>_vol<vol_id>/<vol_id>_<no>_<year>.pdf` using deed number and volume year even when `meta.json` is absent or the portal `vol_id` differs from worklist `volume_no`, verifying `%PDF` header and non-empty size.
+- Treat `target_deeds` as total (`reused + newly downloaded`): reuse local unsubmitted PDFs first and download only the remaining deficit (`0` portal downloads if `target_deeds` already exists locally).
+- Validate sibling `<stem>_extracted.json` files and exclude already-extracted deeds from Gemini Batch API calls (skipping Stage 2 explicit cache and Batch job creation completely when all queued deeds are extracted), while passing all queued deeds into Stage 3 enrichment and form filling.
+
+### Fixed — Stage 3B Form Filling (DOM Add & HTTP `200 OK` Tab Saves / Submit)
+- Verified entered Party and Property inputs beforehand, and switched Party Add (`#createbtn`) and Property Add (`#createpropbtn`) to strict visible DOM row-count and content checks with zero `POST`/`PUT` network waits.
+- Enforced `HTTP 200 OK` (`POST`/`PUT`) confirmation across **all 3 tab Save buttons** (`Index Save`, `Party Save`, and `Property Save`), `user/v2/village/listv2`, and Final Submit (`meta-data/v1/request/create`), while preserving Index `400` page-conflict range retry and event-driven District → Registration Office → Circle → Village/Thana selection (verifying Circle display text and hidden ID).
+
+### Fixed — `.env` Editor Integrity & Mouse-Wheel Protection
+- Enforced `Qt.FocusPolicy.StrongFocus` and unfocused wheel-event ignoring on `ON_VOLUME_FAILURE` and all `QComboBox` / `QSpinBox` / `QDoubleSpinBox` controls inside the `.env` scroll container so page scrolling never alters settings accidentally.
+- Fixed trailing-newline rendering during `.env` saves, added verified-backup cleanup for legacy `SYS-*DEED_NO` corrupted keys, and added `Remove`/`Undo` support for custom `.env` variables.
+
+### Improved — Release History Fallback & Offline Rollback Import
+- Added GitHub `releases.atom` fallback discovery when the GitHub Releases API is rate-limited, and added **Import .exe...** in **Updates → Version Rollback and Cleanup** (reading PE `VS_FIXEDFILEINFO` or filename version) so older installers can be imported offline for rollback.
+
 ## [1.0.3] - 2026-12-11
 
 ### Added — Optional Modern Glass UI Color Themes (Settings)

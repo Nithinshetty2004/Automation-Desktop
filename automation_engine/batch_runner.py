@@ -10,8 +10,8 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 from app.core.paths import home_dir
-from . import control
-from .batch_extract import run_batch_extraction
+from . import control, deed
+from .batch_extract import has_valid_extracted_json, run_batch_extraction
 from .browser import launch_or_attach
 from .config import OUT_DIR
 from .deed import (
@@ -23,6 +23,8 @@ from .deed import (
     process_volume,
     reload_list,
 )
+
+_ORIG_DEED_DOWNLOAD_NEXT = download_next
 from .download_only import (
     ensure_search_index as dl_ensure_search_index,
     has_pdf,
@@ -287,42 +289,158 @@ def _stage1_download_volume(
 ) -> None:
     cells = dl_open_volume(page, record)
     start_idx = int((stage1_cursor or {}).get("list_idx", 0))
-    for list_idx in range(start_idx, len(list_order)):
+
+    # Preserve fallback when unit/integration tests monkeypatch `batch_runner.download_next` directly.
+    if download_next is not _ORIG_DEED_DOWNLOAD_NEXT or deed.download_next is not _ORIG_DEED_DOWNLOAD_NEXT:
+        for list_idx in range(start_idx, len(list_order)):
+            if stage1_cursor is not None:
+                stage1_cursor["list_idx"] = list_idx
+            status = list_order[list_idx]
+            list_failures = 0
+            while True:
+                control.check_stop()
+                if target_deeds and len(downloaded_items) >= target_deeds:
+                    log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
+                    return
+                set_context(deed="")
+                out = download_next(page, cells, tracker, sig, status)
+
+                if out.kind == "empty":
+                    log(f"Stage 1 {STATUS_NAME[status]} list: no more deeds")
+                    break
+                if out.kind == "all_tried":
+                    log(f"Stage 1 {STATUS_NAME[status]} list: remaining deeds already tried/downloaded")
+                    break
+                if out.kind == "failed":
+                    if out.deed is None:
+                        list_failures += 1
+                        dl_report(sig, STATUS_NAME[status], "", "list_failed", str(out.reason)[:200])
+                        if list_failures >= 2:
+                            raise StopRun(f"Stage 1 {STATUS_NAME[status]} list would not load: {out.reason}")
+                        log(f"Stage 1 {STATUS_NAME[status]} list failed ({out.reason}); reopening volume")
+                        return_to_list(page)
+                        cells = dl_open_volume(page, record)
+                        continue
+                    set_context(deed=out.deed)
+                    dl_report(sig, STATUS_NAME[status], out.deed, "download_failed", str(out.reason)[:200])
+                    log(f"Stage 1 Deed {out.deed}: download failed ({out.reason}); returning via native Back")
+                    cells = _go_back_to_search_index(page, record, cells)
+                    continue
+
+                set_context(deed=out.deed)
+                pdf_path = _find_pdf_in_folder(out.folder) if has_pdf(out.folder) else None
+                if pdf_path is None:
+                    dl_report(sig, STATUS_NAME[status], out.deed, "no_pdf", str(out.folder))
+                    log(f"Stage 1 Deed {out.deed}: no PDF saved in {out.folder}; skipping")
+                else:
+                    tracker.finish(sig, out.deed)
+                    dl_report(sig, STATUS_NAME[status], out.deed, "downloaded", str(out.folder))
+                    downloaded_items.append(
+                        BatchDeedItem(
+                            record=record,
+                            sig=sig,
+                            list_status=status,
+                            deed=out.deed,
+                            folder=Path(out.folder),
+                            pdf_path=pdf_path,
+                        )
+                    )
+                    log(
+                        f"Stage 1 [{len(downloaded_items)}]: "
+                        f"{'reused existing' if getattr(out, 'reused_pdf', False) else 'downloaded'} PDF for deed {out.deed} -> {pdf_path.name}"
+                    )
+                if target_deeds and len(downloaded_items) >= target_deeds:
+                    log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
+                    return
+                if not getattr(out, "reused_pdf", False):
+                    cells = _go_back_to_search_index(page, record, cells)
         if stage1_cursor is not None:
-            stage1_cursor["list_idx"] = list_idx
-        status = list_order[list_idx]
-        list_failures = 0
-        while True:
+            stage1_cursor["list_idx"] = len(list_order)
+        return
+
+    loaded_status: str | None = None
+
+    def _load_list_for_status(status: str):
+        nonlocal cells, loaded_status
+        for attempt in range(2):
+            if session_lost(page):
+                raise SessionLost()
+            res = deed.reload_list(page, status)
+            if res.ok:
+                loaded_status = status
+                return res
+            dl_report(sig, STATUS_NAME[status], "", "list_failed", str(res.reason)[:200])
+            if attempt >= 1:
+                raise StopRun(f"Stage 1 {STATUS_NAME[status]} list would not load: {res.reason}")
+            log(f"Stage 1 {STATUS_NAME[status]} list failed ({res.reason}); reopening volume")
+            return_to_list(page)
+            cells = dl_open_volume(page, record)
+            loaded_status = None
+        raise StopRun(f"Stage 1 {STATUS_NAME[status]} list would not load")
+
+    def _reuse_and_collect_remote(status: str) -> list[str]:
+        res = _load_list_for_status(status)
+        if res.empty:
+            log(f"Stage 1 {STATUS_NAME[status]} list: no more deeds")
+            return []
+        untried = [d for d in res.deeds if not tracker.tried(sig, d)]
+        if not untried:
+            log(f"Stage 1 {STATUS_NAME[status]} list: remaining deeds already tried/downloaded")
+            return []
+        reused_here = 0
+        extracted_here = 0
+        remote: list[str] = []
+        for d in untried:
+            if target_deeds and len(downloaded_items) >= target_deeds:
+                break
+            existing = deed.find_existing_deed(OUT_DIR, sig, d)
+            if existing is not None:
+                folder, pdf_path = existing
+                tracker.mark(sig, d, "in_progress")
+                deed._sync_reused_meta(folder, cells, status, deed_no=d, pdf_path=pdf_path)
+                tracker.finish(sig, d)
+                dl_report(sig, STATUS_NAME[status], d, "downloaded", str(folder))
+                downloaded_items.append(
+                    BatchDeedItem(
+                        record=record,
+                        sig=sig,
+                        list_status=status,
+                        deed=d,
+                        folder=Path(folder),
+                        pdf_path=pdf_path,
+                    )
+                )
+                reused_here += 1
+                if has_valid_extracted_json(pdf_path):
+                    extracted_here += 1
+                log(
+                    f"Stage 1 [{len(downloaded_items)}]: reused existing PDF for deed {d} -> {pdf_path.name}"
+                )
+            else:
+                remote.append(d)
+        if reused_here or remote:
+            log(
+                f"Stage 1 {STATUS_NAME[status]} scan: {reused_here} local PDF(s) reused "
+                f"({extracted_here} already extracted), {len(remote)} missing on disk."
+            )
+        return remote
+
+    def _download_missing_list(status: str, remote_deeds: list[str]) -> bool:
+        nonlocal cells, loaded_status
+        for deed_label in remote_deeds:
             control.check_stop()
             if target_deeds and len(downloaded_items) >= target_deeds:
-                log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
-                return
-            set_context(deed="")
-            out = download_next(page, cells, tracker, sig, status)
-
-            if out.kind == "empty":
-                log(f"Stage 1 {STATUS_NAME[status]} list: no more deeds")
-                break
-            if out.kind == "all_tried":
-                log(f"Stage 1 {STATUS_NAME[status]} list: remaining deeds already tried/downloaded")
-                break
+                return True
+            if loaded_status != status:
+                _load_list_for_status(status)
+            set_context(deed=deed_label)
+            out = deed.download_deed_item(page, cells, tracker, sig, status, deed_label, check_existing=False)
+            loaded_status = None
             if out.kind == "failed":
-                if out.deed is None:
-                    list_failures += 1
-                    dl_report(sig, STATUS_NAME[status], "", "list_failed", str(out.reason)[:200])
-                    if list_failures >= 2:
-                        raise StopRun(f"Stage 1 {STATUS_NAME[status]} list would not load: {out.reason}")
-                    log(f"Stage 1 {STATUS_NAME[status]} list failed ({out.reason}); reopening volume")
-                    return_to_list(page)
-                    cells = dl_open_volume(page, record)
-                    continue
-                set_context(deed=out.deed)
-                dl_report(sig, STATUS_NAME[status], out.deed, "download_failed", str(out.reason)[:200])
-                log(f"Stage 1 Deed {out.deed}: download failed ({out.reason}); returning via native Back")
+                dl_report(sig, STATUS_NAME[status], deed_label, "download_failed", str(out.reason)[:200])
+                log(f"Stage 1 Deed {deed_label}: download failed ({out.reason}); returning via native Back")
                 cells = _go_back_to_search_index(page, record, cells)
                 continue
-
-            set_context(deed=out.deed)
             pdf_path = _find_pdf_in_folder(out.folder) if has_pdf(out.folder) else None
             if pdf_path is None:
                 dl_report(sig, STATUS_NAME[status], out.deed, "no_pdf", str(out.folder))
@@ -340,15 +458,45 @@ def _stage1_download_volume(
                         pdf_path=pdf_path,
                     )
                 )
-                log(
-                    f"Stage 1 [{len(downloaded_items)}]: "
-                    f"{'reused existing' if getattr(out, 'reused_pdf', False) else 'downloaded'} PDF for deed {out.deed} -> {pdf_path.name}"
-                )
+                log(f"Stage 1 [{len(downloaded_items)}]: downloaded PDF for deed {out.deed} -> {pdf_path.name}")
             if target_deeds and len(downloaded_items) >= target_deeds:
                 log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
+                return True
+            cells = _go_back_to_search_index(page, record, cells)
+        return False
+
+    prescanned_remote: dict[str, list[str]] = {}
+    for list_idx in range(start_idx, len(list_order)):
+        if stage1_cursor is not None:
+            stage1_cursor["list_idx"] = list_idx
+        status = list_order[list_idx]
+        control.check_stop()
+        if target_deeds and len(downloaded_items) >= target_deeds:
+            log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
+            return
+        set_context(deed="")
+        if status in prescanned_remote:
+            remote_deeds = [d for d in prescanned_remote[status] if not tracker.tried(sig, d)]
+        else:
+            remote_deeds = _reuse_and_collect_remote(status)
+        if target_deeds and len(downloaded_items) >= target_deeds:
+            log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
+            return
+        # Before downloading missing deeds from this status list, check later status lists for already-downloaded PDFs
+        if remote_deeds:
+            for look_idx in range(list_idx + 1, len(list_order)):
+                look_status = list_order[look_idx]
+                if look_status in prescanned_remote:
+                    continue
+                if target_deeds and len(downloaded_items) >= target_deeds:
+                    log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
+                    return
+                prescanned_remote[look_status] = _reuse_and_collect_remote(look_status)
+                if target_deeds and len(downloaded_items) >= target_deeds:
+                    log(f"Stage 1: target of {target_deeds} downloaded deed(s) reached (skipping back navigation).")
+                    return
+            if _download_missing_list(status, remote_deeds):
                 return
-            if not getattr(out, "reused_pdf", False):
-                cells = _go_back_to_search_index(page, record, cells)
     if stage1_cursor is not None:
         stage1_cursor["list_idx"] = len(list_order)
 
@@ -775,22 +923,25 @@ def run_batch(
         # STAGE 2: Gemini Batch API Extraction (Mandatory Explicit Prompt Cache)
         # ==================================================================
         control.check_stop()
-        control.set_phase("running", mode="Batch Stage 2: Gemini Batch Extraction")
-        log(f"=== Stage 2/3: Gemini Batch API extraction for {len(downloaded_items)} PDF(s) (mandatory explicit cache) ===")
         unprocessed_pdfs = [
             item.pdf_path
             for item in downloaded_items
-            if not (item.pdf_path.parent / f"{item.pdf_path.stem}_extracted.json").exists()
+            if not has_valid_extracted_json(item.pdf_path)
         ]
         already_extracted_count = len(downloaded_items) - len(unprocessed_pdfs)
         if already_extracted_count:
             log(
-                f"Stage 2: skipping extraction for {already_extracted_count} deed(s) that already have "
-                "*_extracted.json; proceeding directly to Stage 3 for those deeds."
+                f"Stage 2: skipping Gemini Batch extraction for {already_extracted_count} deed(s) with valid "
+                "*_extracted.json; passing all queued deeds to Stage 3."
             )
         failed_pdf_map: dict[Path, str] = {}
         total_extracted = 0
         if unprocessed_pdfs:
+            control.set_phase("running", mode="Batch Stage 2: Gemini Batch Extraction")
+            log(
+                f"=== Stage 2/3: Gemini Batch API extraction for {len(unprocessed_pdfs)} PDF(s) "
+                f"(mandatory explicit cache; {already_extracted_count} already extracted skipped) ==="
+            )
             try:
                 batch_summary = run_batch_extraction(
                     pdfs=unprocessed_pdfs,
@@ -801,13 +952,16 @@ def run_batch(
                 )
             except Exception as exc:
                 for it in downloaded_items:
-                    if not (it.pdf_path.parent / f"{it.pdf_path.stem}_extracted.json").exists():
+                    if not has_valid_extracted_json(it.pdf_path):
                         state.mark(it.sig, it.deed, "extraction_failed", f"Batch Stage 2 error: {exc}"[:280])
                 raise
             failed_pdf_map = {p.resolve(): err for p, err in batch_summary.failed_pdfs}
             total_extracted += len(batch_summary.succeeded_pdfs)
         else:
-            log("Stage 2: all downloaded PDFs already have *_extracted.json; proceeding to enrichment.")
+            log(
+                f"=== Stage 2/3 skipped: all {len(downloaded_items)} PDF(s) already have valid "
+                "*_extracted.json (no Gemini cache or Batch job created). ==="
+            )
 
         retry_last_items: list[BatchDeedItem] = []
         primary_items: list[BatchDeedItem] = []

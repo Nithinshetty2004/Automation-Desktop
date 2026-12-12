@@ -267,6 +267,187 @@ class EventDrivenFillAndExpectResponseTests(unittest.TestCase):
         inst_page.wait_for_load_state.assert_not_called()
         inst_page.wait_for_function.assert_called_once()
 
+    def test_party_and_property_add_verify_dom_only_and_all_three_saves_enforce_http_200(self):
+        from contextlib import contextmanager
+        from types import SimpleNamespace
+        from automation_engine import forms
+
+        events = []
+
+        class _StubLoc:
+            def __init__(self, *, val="", count_val=1, text=""):
+                self._val = val
+                self._count = count_val
+                self._text = text
+
+            def wait_for(self, state=None, timeout=None):
+                return None
+
+            def scroll_into_view_if_needed(self):
+                return None
+
+            def click(self, force=False):
+                return None
+
+            def fill(self, val):
+                self._val = val
+
+            def press_sequentially(self, val, delay=0):
+                self._val += val
+
+            def press(self, _k):
+                return None
+
+            def dispatch_event(self, _ev):
+                return None
+
+            def input_value(self):
+                return self._val
+
+            def inner_text(self):
+                return self._text
+
+            def count(self):
+                return self._count
+
+            def is_checked(self):
+                return True
+
+            def evaluate(self, _js):
+                return self._val
+
+            @property
+            def first(self):
+                return self
+
+        class _BtnLoc(_StubLoc):
+            def __init__(self, on_click):
+                super().__init__(count_val=1)
+                self._on_click = on_click
+
+            def click(self, force=False):
+                self._on_click()
+
+        class _DomAndSavePage:
+            def __init__(self):
+                self.listeners = {}
+                self.party_rows = []
+                self.prop_rows = []
+                self.next_post = None
+                self.fields = {
+                    "#party_name": _StubLoc(val="Ram"),
+                    "#party_relation_name": _StubLoc(val="Shyam"),
+                    "#volume_edit_district": _StubLoc(text="Purnea"),
+                    "#volume_edit_sro": _StubLoc(text="Purnea Sadar"),
+                    "#prop_sro": _StubLoc(val="Purnea Sadar"),
+                    "#prop_circle": _StubLoc(val="Krityanand Nagar"),
+                    "#prop_circle_id": _StubLoc(val="C-101", count_val=1),
+                }
+                self.btn_add_party = _BtnLoc(lambda: self._add_party_dom())
+                self.btn_add_prop = _BtnLoc(lambda: self._add_prop_dom())
+                self.btn_party_save = _BtnLoc(lambda: events.append("party_save_click"))
+                self.btn_prop_save = _BtnLoc(lambda: events.append("prop_save_click"))
+
+            def _add_party_dom(self):
+                events.append("party_add_dom")
+                self.party_rows.append(self.fields["#party_name"].input_value())
+
+            def _add_prop_dom(self):
+                events.append("prop_add_dom")
+                self.prop_rows.append(("22", "45"))
+
+            def on(self, ev, fn):
+                self.listeners.setdefault(ev, []).append(fn)
+
+            def remove_listener(self, ev, fn):
+                if ev in self.listeners and fn in self.listeners[ev]:
+                    self.listeners[ev].remove(fn)
+
+            def wait_for_timeout(self, _ms):
+                return None
+
+            def wait_for_function(self, js, arg=None, timeout=None):
+                events.append(("wait_for_function", arg))
+                return True
+
+            def evaluate(self, js, arg=None):
+                if arg == fill.PARTY_ROWS:
+                    return len(self.party_rows)
+                if arg == fill.PROPERTY_ROWS:
+                    return len(self.prop_rows)
+                if arg == "#party_type":
+                    return "Executant"
+                return ""
+
+            def locator(self, sel, **_kw):
+                if sel == "#createbtn":
+                    return self.btn_add_party
+                if sel == "#createpropbtn":
+                    return self.btn_add_prop
+                if "#nav-profile" in sel and "button" in sel:
+                    self.next_post = ("https://portal/meta-data/party/save", 200)
+                    return self.btn_party_save
+                if "#nav-property" in sel and "button" in sel:
+                    self.next_post = ("https://portal/meta-data/property/save", 200)
+                    return self.btn_prop_save
+                return self.fields.get(sel, _StubLoc())
+
+            @contextmanager
+            def expect_response(self, predicate, timeout=None):
+                # Strict guard: MUST NOT be called when clicking #createbtn or #createpropbtn!
+                if self.next_post is None:
+                    raise AssertionError("expect_response was unexpectedly invoked during DOM-only Add")
+                url, status = self.next_post
+                self.next_post = None
+                holder = SimpleNamespace(value=None)
+                yield holder
+                resp = SimpleNamespace(url=url, status=status, request=SimpleNamespace(method="POST"))
+                assert predicate(resp)
+                holder.value = resp
+                for fn in list(self.listeners.get("response", [])):
+                    fn(resp)
+
+        page = _DomAndSavePage()
+        act = forms.Activity(page)
+        act.start()
+        try:
+            with (
+                mock.patch.object(fill, "open_tab"),
+                mock.patch.object(fill, "choose_option"),
+                mock.patch.object(fill, "fill_field"),
+                mock.patch.object(fill, "fill_property_input"),
+                mock.patch.object(fill, "_pick_circle_and_village"),
+                mock.patch.object(fill, "_fill_khata_field", return_value="22"),
+                mock.patch.object(fill, "_fill_khasra_field", return_value="45"),
+                mock.patch.object(fill, "log"),
+                mock.patch.object(forms, "log"),
+            ):
+                fill._fill_party(
+                    page,
+                    act,
+                    {"parties": [{"party_type": "Executant", "name": "Ram", "relation_name": "Shyam"}]},
+                )
+                fill._fill_property(
+                    page,
+                    act,
+                    {"properties": [{"thana_no": "341", "khata_no": "22", "khasra_no": "45", "candidates": []}]},
+                )
+        finally:
+            act.stop()
+
+        self.assertIn("party_add_dom", events)
+        self.assertIn("party_save_click", events)
+        self.assertIn("prop_add_dom", events)
+        self.assertIn("prop_save_click", events)
+
+        # Non-200 HTTP response (e.g. 201 or 302) must fail click_and_confirm_write
+        bad_page = _DomAndSavePage()
+        bad_page.next_post = ("https://portal/meta-data/party/save", 302)
+        bad_act = forms.Activity(bad_page)
+        with mock.patch.object(forms, "log"):
+            with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
+                forms.click_and_confirm_write(bad_page, bad_act, lambda: None, "Party Save")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
